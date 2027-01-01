@@ -764,12 +764,16 @@ def test_a_rejections_reason_stands_in_a_line_the_shareable_copy_never_holds(mon
     assert len(lines) == 2 and len(held) == 1 and held[0].full_only
 
 
+def test_one_check_of_the_sign_in_set_sends_no_more_than_the_page_says() -> None:
+    assert max(one.requests for one in nuclei_list.sets()["default-logins"].values()) == 16
+
+
 def test_limitations_says_what_an_infra_finding_does_not_say_and_which_report_is_the_first_to_print_one() -> None:
     lines = (Path(__file__).resolve().parents[1] / "docs/engineering/known-gaps.md").read_text(encoding="utf-8").splitlines()
     rows = {line.split(" | ")[0].removeprefix("| "): line for line in lines if line.startswith("| ")}
     for gap, phrases in {
             "A report an older Knight wrote leaves five lanes out": ("`knight ci`", "`report.unprinted`", "rather than leave it out in silence", "reads as it was written"),
-            "An infra finding says that a template matched, and little more": ("nuclei's word", "the origin and not the path", "up to 49 sign-ins a call", "lock an account",
+            "An infra finding says that a template matched, and little more": ("nuclei's word", "the origin and not the path", "up to 16 sign-ins a call for one check", "the public passwords of the checks that matched there", "lock an account",
                                                                                "ended as failed makes no finding", "is never retested", "a decoy", "a store in front")}.items():
         assert rows[gap].count(" | ") == 2 and not [p for p in phrases if p not in rows[gap]], gap
 

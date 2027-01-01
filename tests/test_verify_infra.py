@@ -326,7 +326,7 @@ def test_limitations_says_what_the_infra_judge_cannot_close():
     (row,) = [line for line in lines if line.startswith("| An infra finding is dropped only when the target answered nuclei's own requests |")]
     for phrase in ("`knight verify` makes three fresh nuclei calls for an infra finding", "in all three fresh nuclei calls", "a first request after a restart", "stays a candidate",
                    "no later call brings back a finding a person rejected", "401, 403, 407, 429", "a front page with 200", "is never dropped by itself", "the address the finding was last seen at",
-                   "no run there has yet dropped a finding", "Those small calls never drop a finding", "three whole calls follow"):
+                   "no run there has yet dropped a finding", "Those small calls never drop a finding", "three whole calls follow", "confirmed by a refusal, whoever gave it"):
         assert phrase in row, phrase
     assert row.count(" | ") == 2
 
