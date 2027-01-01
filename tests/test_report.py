@@ -647,7 +647,7 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     notes = report.load_notes(NOTES)
     assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5",
                                 "knight.report/6", "knight.report/7", "knight.report/8", "knight.report/9", "knight.report/10",
-                                "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/14", "knight.report/15", "knight.report/16", "knight.report/17", "knight.report/18", "knight.report/19") and report.RENDERER == "knight.report/19"
+                                "knight.report/11", "knight.report/12", "knight.report/13", "knight.report/14", "knight.report/15", "knight.report/16", "knight.report/17", "knight.report/18", "knight.report/19", "knight.report/20") and report.RENDERER == "knight.report/20"
     old = report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/1")
     raws = {"full": report.render(old, "full"), "sanitized": report.render(report.sanitize(old, ENGAGEMENT), "sanitized")}
     assert b"Renderer\\: `knight.report/1`" in raws["full"] and b"Replay 1 of" not in raws["full"]
@@ -676,10 +676,10 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     assert json.loads(signature["data"]["statement"])["renderer"] == "knight.report/1"
     for tier in report.TIERS:
         assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES, signed=True) == [], tier
-    # The same chain under knight.report/19, the renderer new reports take, names every replay entry, and lints too.
+    # The same chain under knight.report/20, the renderer new reports take, names every replay entry, and lints too.
     new = report.build(ENGAGEMENT, scope.verify(*signed), None, notes)
     raw = report.render(new, "full")
-    assert b"Renderer\\: `knight.report/19`" in raw
+    assert b"Renderer\\: `knight.report/20`" in raw
     (ver,) = rows_with(raw, 4, "Verified: ")
     assert f", judged on replay entries {entries_said(seqs)}: " in ver[0] and seqs_of(raw, ver[1]) == {v["seq"], *seqs}
     (again,) = rows_with(raw, 4, "Reproduced again: ")
@@ -687,7 +687,7 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     (row,) = rows_with(raw, 6, f": the verifier could not decide at audit chain entry {stuck['seq']}: ")
     assert {r["seq"] for r in c["tried"]} <= seqs_of(raw, row[1])
     kept_new, entry = report.write(new, "full", raw)
-    assert entry["data"]["renderer"] == "knight.report/19"
+    assert entry["data"]["renderer"] == "knight.report/20"
     assert report.lint(kept_new, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == []
     # A renderer this version does not hold renders nothing.
     with pytest.raises(report.ReportError, match="knight.report/99"):
@@ -766,7 +766,7 @@ def test_renderer_4_is_the_default_and_3_still_renders_and_lints(home, signed):
     # renderable too, new reports to /8, then /9, /10, /11 and /12, the counts of what was answered to /14, and a call on a binary to /17. A renderer this version does not hold
     # renders nothing.
     report = importlib.import_module("knight.report")
-    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE, SIX, SEVEN, EIGHT, NINE, TEN, ELEVEN, TWELVE, THIRTEEN, FOURTEEN, FIFTEEN, SIXTEEN, SEVENTEEN, EIGHTEEN, NEWEST)
+    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE, SIX, SEVEN, EIGHT, NINE, TEN, ELEVEN, TWELVE, THIRTEEN, FOURTEEN, FIFTEEN, SIXTEEN, SEVENTEEN, EIGHTEEN, NINETEEN, NEWEST)
     assert report.RENDERER == NEWEST
     verified_csp()
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
@@ -7549,7 +7549,7 @@ def test_every_renderer_leaves_out_the_lanes_that_came_after_it_and_every_reader
     # The request smuggling and the cache poisoning findings are left out by type, since their lane is web and old: knight.report/15 is the first to print them.
     assert report.LATER_TYPES == ("web.request_smuggling", "web.cache_poisoning")
     assert {renderer: report.left_out(renderer) for renderer in report.RENDERERS} == {
-        **dict.fromkeys(report.NO_RANGE_PART, frozenset((*report.LATER_LANES, *report.LATER_TYPES))), **dict.fromkeys(("knight.report/15", "knight.report/16", "knight.report/17", "knight.report/18"), frozenset(report.LATER_LANES)), "knight.report/19": frozenset()}
+        **dict.fromkeys(report.NO_RANGE_PART, frozenset((*report.LATER_LANES, *report.LATER_TYPES))), **dict.fromkeys(("knight.report/15", "knight.report/16", "knight.report/17", "knight.report/18"), frozenset(report.LATER_LANES)), "knight.report/19": frozenset(), "knight.report/20": frozenset()}
     assert report.left_out("knight.report/the-one-that-prints-them") == frozenset() and not set(report.LATER_LANES) & {"web", "ai", "mcp", "scout"}
     # Every module that reads the findings names the lanes it leaves out, but these: the command that lists them, the verifier
     # that judges them, and the module itself.
@@ -11071,21 +11071,21 @@ def test_a_chain_written_before_prints_its_places_as_fixed_words_at_report_8_and
             assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], (renderer, tier)
 
 
-# A new report renders at the newest renderer by default, knight.report/19 since five more lanes are printed, /18 since what came out of a
-# package is said, /17 since a call on a binary is named, and its header and its chain entry say so; /8 to /18 stay renderable.
+# A new report renders at the newest renderer by default, knight.report/20 since a stop's answer is read, /19 since five more lanes are printed, /18 since what came out of a
+# package is said, /17 since a call on a binary is named, and its header and its chain entry say so; /8 to /19 stay renderable.
 def test_a_new_report_renders_at_the_newest_version_by_default(home, signed):
     report = importlib.import_module("knight.report")
     scan()
-    assert report.RENDERER == "knight.report/19" and report.RENDERERS[-1] == report.RENDERER and "knight.report/7" in report.NO_PLACES
+    assert report.RENDERER == "knight.report/20" and report.RENDERERS[-1] == report.RENDERER and "knight.report/7" in report.NO_PLACES
     assert "knight.report/8" in report.NO_M3B_EVIDENCE and "knight.report/9" in report.NO_KEYED_REASONS and "knight.report/10" in report.NO_WITHHELD and "knight.report/11" in report.NO_DISGUISE and "knight.report/12" in report.BEFORE_13 and "knight.report/13" in report.NO_COUNTS
     assert report.NO_RANGE_PART == (*report.NO_COUNTS, "knight.report/14") and report.NO_BROWSE_CUT == (*report.NO_RANGE_PART, "knight.report/15")
     # Every renderer before knight.report/17 prints a call on a binary as a call with no target, every one before knight.report/18 says
-    # nothing of a package's files, and every one before this prints no lane of milestone M6.
-    assert report.NO_ARTIFACTS == report.RENDERERS[:-3] and report.NO_PACKAGES == report.RENDERERS[:-2] and report.NO_LATER_LANES == report.RENDERERS[:-1]
+    # nothing of a package's files, every one before knight.report/19 prints no lane of milestone M6, and every one before this reads no stop's answer.
+    assert report.NO_ARTIFACTS == report.RENDERERS[:-4] and report.NO_PACKAGES == report.RENDERERS[:-3] and report.NO_LATER_LANES == report.RENDERERS[:-2] and report.UNREAD_ANSWERS == report.RENDERERS[:-1]
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
-    assert model.renderer == "knight.report/19"
+    assert model.renderer == "knight.report/20"
     _kept, entry = report.write(model, "full", report.render(model, "full"))
-    assert entry["data"]["renderer"] == "knight.report/19"
+    assert entry["data"]["renderer"] == "knight.report/20"
 
 
 # Lint rule 11 searches Knight's own words for a home folder's shape in the sanitized tier, so a
@@ -12505,7 +12505,9 @@ SIXTEEN = "knight.report/16"
 SEVENTEEN = "knight.report/17"
 # The renderer that says what came out of a package, the last before the five lanes of milestone M6 were printed.
 EIGHTEEN = "knight.report/18"
-NEWEST = "knight.report/19"
+# The renderer that prints the five lanes, the last before section 8 read how a stop's answer is signed.
+NINETEEN = "knight.report/19"
+NEWEST = "knight.report/20"
 SQL_FIXTURE = "40018-positive.jsonl"
 FORM = "application/x-www-form-urlencoded"
 
@@ -12600,7 +12602,7 @@ def test_renderer_9_follows_the_places_renderer_and_names_no_older_tuple():
     assert report.NO_DISGUISE == (*report.NO_WITHHELD, ELEVEN)
     assert report.BEFORE_13 == (*report.NO_DISGUISE, TWELVE) and report.NO_COUNTS == (*report.BEFORE_13, THIRTEEN)
     assert report.NO_ARTIFACTS == (*report.NO_COUNTS, FOURTEEN, FIFTEEN, SIXTEEN)
-    assert report.RENDERER == NEWEST and report.RENDERERS == (*report.NO_LATER_LANES, NEWEST) == (*report.NO_ARTIFACTS, SEVENTEEN, EIGHTEEN, NEWEST)
+    assert report.RENDERER == NEWEST and report.RENDERERS == (*report.UNREAD_ANSWERS, NEWEST) == (*report.NO_ARTIFACTS, SEVENTEEN, EIGHTEEN, NINETEEN, NEWEST)
     assert report.NO_LATER_LANES == (*report.NO_PACKAGES, EIGHTEEN) and report.NO_PACKAGES == (*report.NO_ARTIFACTS, SEVENTEEN)
     assert report.NO_M3B_EVIDENCE == (*report.NO_PLACES, EIGHT)
     assert report.by_design(NEWEST) == report.by_design(FOURTEEN) == report.by_design(TWELVE) != report.by_design(ELEVEN) == report.by_design(TEN) == report.by_design(NINE) == report.by_design(SIX)
@@ -15704,7 +15706,7 @@ def test_the_renderers_before_14_say_nothing_of_counts(home, signed):
     report = importlib.import_module("knight.report")
     asked_of("n1", requests={"asked": 100, "unanswered": 100})
     notes = report.load_notes(NOTES)
-    assert report.NO_COUNTS == (*report.BEFORE_13, THIRTEEN) and report.RENDERERS == (*report.NO_COUNTS, FOURTEEN, FIFTEEN, SIXTEEN, SEVENTEEN, EIGHTEEN, NEWEST)
+    assert report.NO_COUNTS == (*report.BEFORE_13, THIRTEEN) and report.RENDERERS == (*report.NO_COUNTS, FOURTEEN, FIFTEEN, SIXTEEN, SEVENTEEN, EIGHTEEN, NINETEEN, NEWEST)
     for renderer in report.NO_COUNTS:
         raw = report.render(report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer=renderer), "full")
         assert rows_with(raw, 7, "Not fully tested: ") == rows_with(raw, 7, "No answer shown: ") == [], renderer

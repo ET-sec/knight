@@ -1,6 +1,6 @@
 # Findings report for engagement `lab-001`
 
-Tier\: full\. Renderer\: `knight.report/19`\.
+Tier\: full\. Renderer\: `knight.report/20`\.
 
 As of audit chain entry 11\, hash `b4bf6a9ed0628b5e3fdf539365da5b3c2f7b4450ae0ee3b481e4db1b2bb0af00`\. That entry was written `2027-12-30T10:00:00.013000Z`\.
 

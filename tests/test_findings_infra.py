@@ -233,7 +233,7 @@ def test_version_18_is_the_first_to_read_an_infra_finding_and_the_listing_does()
     nuclei("n1", recorded("detect-ollama"))
     assert len(findings.collect(ENGAGEMENT)) == 1
     for renderer in report.RENDERERS:
-        assert len(findings.collect(ENGAGEMENT, without=report.left_out(renderer))) == (renderer == "knight.report/19"), renderer
+        assert len(findings.collect(ENGAGEMENT, without=report.left_out(renderer))) == (renderer in ("knight.report/19", "knight.report/20")), renderer
 
 
 def test_the_criteria_hash_covers_every_number_the_judge_decides_by(monkeypatch: pytest.MonkeyPatch) -> None:

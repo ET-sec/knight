@@ -342,7 +342,7 @@ def test_an_older_report_of_a_scope_with_artifacts_renders_the_same_bytes(lab, t
         assert not re.search(r"\bartifact\b", part(raw[tier], 2) + part(raw[tier], 7), re.I), tier
     refused = [line for line in part(raw["full"], 7).splitlines() if "Refused: " in line]
     assert len(refused) == 1 and "Refused: target " in refused[0]
-    assert r.RENDERER not in r.NO_ARTIFACTS and r.RENDERERS == (*r.NO_ARTIFACTS, "knight.report/17", "knight.report/18", r.RENDERER)
+    assert r.RENDERER not in r.NO_ARTIFACTS and r.RENDERERS == (*r.NO_ARTIFACTS, "knight.report/17", "knight.report/18", "knight.report/19", r.RENDERER)
 
 
 def test_the_sarif_export_keeps_two_refused_artifacts_apart_and_names_neither(home, tmp_path):

@@ -319,7 +319,7 @@ def test_no_renderer_before_version_18_reads_one() -> None:
     for make in KINDS.values():
         make("r1")
     for renderer in report.RENDERERS:
-        assert len(findings.collect(ENGAGEMENT, without=report.left_out(renderer))) == (3 if renderer == "knight.report/19" else 0), renderer
+        assert len(findings.collect(ENGAGEMENT, without=report.left_out(renderer))) == (3 if renderer in ("knight.report/19", "knight.report/20") else 0), renderer
 
 
 @pytest.mark.parametrize(("found", "words"), [(True, "which is a finding"), (False, "says nothing of how strong the key is"), (None, "nothing was tried")])

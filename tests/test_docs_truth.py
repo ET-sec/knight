@@ -1618,8 +1618,9 @@ def test_report_md_describes_knight_report_4():
     # for knight.report/14, which says how much of what a scan asked got an answer, for knight.report/15, which says how
     # much of a range was called, for knight.report/16, which says when a browse did not look at all it was asked to,
     # for knight.report/17, which names a binary (M7), for knight.report/18, which says what came out of a package,
-    # and for knight.report/19, which prints five more lanes (M6).
-    assert report.RENDERER == "knight.report/19"
+    # for knight.report/19, which prints five more lanes (M6),
+    # and for knight.report/20, which reads how a stop's answer is signed.
+    assert report.RENDERER == "knight.report/20"
     assert "`knight.report/3`, the renderer new reports take" not in flat
     sections = flat.split("## What each section holds", 1)[1].split("## The notes file", 1)[0]
     section4 = sections.split("**Section 4, findings.**", 1)[1].split("**Section 6,", 1)[0]
@@ -1663,7 +1664,7 @@ def test_report_md_describes_knight_report_6():
     assert "\"Model relay calls for a tool to provider P, model M, digest D: N calls.\"" in section3
     assert "\"MITRE ATLAS techniques: <ids>.\"" in section4 and "\"No MITRE ATLAS technique was recorded.\"" in section4
     assert "`knight.report/6` prints `BY_DESIGN_6`" in section7
-    assert re.search(r"`knight\.report/12` to `/19` print `BY_DESIGN_12`", section7) and "signs in only with a test account the signed scope names" in section7
+    assert re.search(r"`knight\.report/12` to `/20` print `BY_DESIGN_12`", section7) and "signs in only with a test account the signed scope names" in section7
     assert [area for area, _reason in report.BY_DESIGN_12] == [area for area, _reason in report.BY_DESIGN_6]
     for area, _reason in report.BY_DESIGN_6[len(report.BY_DESIGN):]:
         assert area in section7, area
@@ -1688,7 +1689,7 @@ def test_report_md_describes_knight_report_7():
     from knight import audit, defender, report
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
-    assert report.RENDERER == "knight.report/19" and report.NO_PLACES[-1] == "knight.report/7" and report.NO_OPEN_STARTS[-1] == "knight.report/6"
+    assert report.RENDERER == "knight.report/20" and report.NO_PLACES[-1] == "knight.report/7" and report.NO_OPEN_STARTS[-1] == "knight.report/6"
     section7 = flat.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
     assert "from `knight.report/7` on, a \"Started, no outcome recorded at this head\" line" in section7
     assert "may have reached the target" in audit.NO_OUTCOME_WORDS and "`audit.no_outcome_starts`" in section7
@@ -3560,7 +3561,7 @@ def test_report_md_describes_knight_report_10():
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
     assert report.NO_KEYED_REASONS == (*report.NO_M3B_EVIDENCE, "knight.report/9") and report.NO_WITHHELD == (*report.NO_KEYED_REASONS, "knight.report/10")
     assert report.NO_DISGUISE[-1] == "knight.report/11"
-    assert report.NO_ARTIFACTS == (*report.NO_BROWSE_CUT, "knight.report/16") and "A new report renders at `knight.report/19`." in flat
+    assert report.NO_ARTIFACTS == (*report.NO_BROWSE_CUT, "knight.report/16") and "A new report renders at `knight.report/20`." in flat
     assert "`knight.report/10` (2026-12-22) prints a keyed `P-` handle" in flat
     assert "a report `knight.report/1` to `knight.report/9` wrote renders and lints as before" in flat
     assert "From `knight.report/10` on, no line of the sanitized tier's sections, a heading, a table and plain words included, holds a SHA-256" in flat
@@ -3576,9 +3577,9 @@ def test_report_md_describes_knight_report_11():
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
     assert report.NO_DISGUISE == (*report.NO_WITHHELD, "knight.report/11") and report.NO_SPELLED == report.NO_WITHHELD
     assert report.NO_PACKAGES == (*report.NO_ARTIFACTS, "knight.report/17") and report.NO_LATER_LANES == (*report.NO_PACKAGES, "knight.report/18")
-    assert report.RENDERERS == (*report.NO_LATER_LANES, "knight.report/19")
+    assert report.UNREAD_ANSWERS == (*report.NO_LATER_LANES, "knight.report/19") and report.RENDERERS == (*report.UNREAD_ANSWERS, "knight.report/20")
     assert "`knight.report/11` learns a refused call's target, profile, lane and tool as its reasons spell them" in flat
-    assert "a report `knight.report/1` to `knight.report/10` wrote renders and lints as before." in flat and "A new report renders at `knight.report/19`." in flat
+    assert "a report `knight.report/1` to `knight.report/10` wrote renders and lints as before." in flat and "A new report renders at `knight.report/20`." in flat
     assert "From `knight.report/11` on the reason a person typed for a finding's rejection or for a halt is withheld" in flat
     # The page quotes what lint says of an older report, which names the version to render it at.
     assert f'"{report.ACCOUNTS_UNSCRUBBED}"' in flat
@@ -3646,7 +3647,7 @@ def test_report_md_says_which_renderer_prints_the_sign_in_row():
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text(encoding="utf-8").split())
     section7 = flat.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
-    assert re.search(r"`knight\.report/12` to `/19` print `BY_DESIGN_12`", section7) and "signs in only with a test account the signed scope names" in section7
+    assert re.search(r"`knight\.report/12` to `/20` print `BY_DESIGN_12`", section7) and "signs in only with a test account the signed scope names" in section7
     assert "says that exploit class web work no signed approval named did not run" in section7
     assert [area for area, _reason in report.BY_DESIGN_12] == [area for area, _reason in report.BY_DESIGN_6]
 
@@ -3686,7 +3687,7 @@ def test_report_md_describes_knight_report_15():
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text(encoding="utf-8").split())
     ci = " ".join((ROOT / "docs" / "ci.md").read_text(encoding="utf-8").split())
-    assert report.RENDERER == "knight.report/19" and "A new report renders at `knight.report/19`." in flat
+    assert report.RENDERER == "knight.report/20" and "A new report renders at `knight.report/20`." in flat
     assert "`knight.report/15` adds the section 7 line for a scope target of which some addresses answered" in flat
     assert "a report `knight.report/1` to `knight.report/14` wrote renders and lints as before" in flat
     section7 = flat.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]

@@ -596,7 +596,7 @@ from knight.canary import PATTERN as CANARY_MARKER
 from knight.container import MAX_OUTPUT
 from knight.output import UNSAFE
 
-RENDERER = "knight.report/19"
+RENDERER = "knight.report/20"
 # The renderer that cites only the last replay entry of a verdict, which `build` still renders for the reports it wrote.
 CITES_ONE_REPLAY = "knight.report/1"
 # The renderers written while a verifier's drop was final: they read the chain with findings' reopen off, so a report
@@ -679,6 +679,9 @@ LATER_TYPES = tuple(web_checks.KINDS)
 # renders and lints as it did.
 LATER_LANES = ("infra", "identity", "capture", "cloud-audit", "cluster-audit")
 NO_LATER_LANES = (*NO_PACKAGES, "knight.report/18")
+# The renderers written before section 8 said of a resume or an acknowledgement that it does not count: none reads how such an entry is
+# signed, so a report one of them wrote renders and lints as it did; knight.report/20 is the first.
+UNREAD_ANSWERS = (*NO_LATER_LANES, "knight.report/19")
 # The renderers written before a race call filed a finding of its own: each reads the chain without it (findings.collect's
 # `races`), so a report one of them wrote renders and lints as it did; knight.report/14 is the first.
 NO_RACES = NO_COUNTS
@@ -10172,7 +10175,7 @@ TREE_INPUTS = (("catalog_sha256", "the report was rendered with another tool cat
                ("criteria_sha256", "the report was rendered with another criteria table of the verifier than this tree holds"),
                ("catalog_bytes_sha256", "the tool catalog changed since this report was rendered: render it again"))
 # The renderer versions this version of Knight can render again, so it can lint a report any of them wrote.
-RENDERERS = (*NO_LATER_LANES, RENDERER)
+RENDERERS = (*UNREAD_ANSWERS, RENDERER)
 PROSE_OPEN = re.compile(r"(`{3,})tester-prose")
 CLAIM_MARK = re.compile(r" <!--claim:(c[0-9]+)-->$")
 INDEX_HEADING = "## " + markdown_text("Evidence index")

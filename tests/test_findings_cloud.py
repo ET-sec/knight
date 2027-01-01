@@ -502,7 +502,7 @@ def test_version_18_is_the_first_to_read_a_cloud_finding_and_one_that_left_it_ou
     assert said is not None and "of lane cloud-audit, which this version of Knight does not print" in said
     assert len(findings.collect(ENGAGEMENT)) == 1
     for renderer in report.RENDERERS:
-        assert len(findings.collect(ENGAGEMENT, without=report.left_out(renderer))) == (renderer == "knight.report/19"), renderer
+        assert len(findings.collect(ENGAGEMENT, without=report.left_out(renderer))) == (renderer in ("knight.report/19", "knight.report/20")), renderer
 
 
 def test_the_lanes_lines_say_the_setting_its_source_and_that_no_repository_was_read() -> None:

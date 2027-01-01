@@ -243,7 +243,7 @@ def test_version_18_is_the_first_to_read_an_identity_finding_and_the_listing_doe
     jwt("j1", recorded())
     assert len(findings.collect(ENGAGEMENT)) == 1
     for renderer in report.RENDERERS:
-        assert len(findings.collect(ENGAGEMENT, without=report.left_out(renderer))) == (renderer == "knight.report/19"), renderer
+        assert len(findings.collect(ENGAGEMENT, without=report.left_out(renderer))) == (renderer in ("knight.report/19", "knight.report/20")), renderer
 
 
 def test_a_stopped_call_with_a_taken_token_says_to_run_it_again() -> None:
