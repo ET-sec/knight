@@ -1074,6 +1074,29 @@ def test_every_reader_of_an_answer_is_handed_the_scope_in_force():
                     "modelpipe audit.halt_stands(engagement, entries, None, None)"], bare
 
 
+def test_no_start_can_hand_a_reader_of_an_answer_a_key_and_no_scope():
+    """With no scope the pin says whether the key file alone is enough, and a lost pin says that it is. So what may pass none is named here: the
+    readers themselves, what counts for the campaign's page, and the watch screen, which asks audit.judging_key first. A start that could pass
+    none, by its parameter's type or by the word None, joins the list and fails."""
+    import ast
+
+    asks = {"paused", "legal_hold", "unanswered_crash", "unanswered", "refusals", "counted_refusals", "answered", "pause_refusal", "pause_check", "standing",
+            "halt_stands", "touched", "last_moment", "_start_refusal", "ended"}
+    loose = set()
+    for path in sorted(Path(audit.__file__).parent.glob("*.py")):
+        for fn in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(fn, ast.FunctionDef):
+                continue
+            noted = {a.arg: ast.unparse(a.annotation) for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs) if a.annotation is not None}
+            may = {name for name, kind in noted.items() if "dict" in kind and "None" in kind}
+            for call in (n for n in ast.walk(fn) if isinstance(n, ast.Call) and getattr(n.func, "attr", getattr(n.func, "id", "")) in asks):
+                named = [k.value for k in call.keywords if k.arg == "verified_scope"]
+                if any(isinstance(g, ast.Name) and g.id in may for g in (*named, *call.args)) or any(isinstance(g, ast.Constant) for g in named):
+                    loose.add(f"{path.stem}.{fn.name}")
+    assert loose == {"audit.halt_stands", "audit._lifts", "audit._acknowledges", "audit._release_through", "campaign.answered", "campaign.unanswered",
+                     "campaign.refusals", "campaign.counted_refusals", "control._answers", "screen.view"}, loose
+
+
 @needs_opa
 def test_one_touch_approves_a_whole_plan(tmp_path, home, keys, soft, capsys, docker):
     path = enrolled(tmp_path, keys, soft)

@@ -2231,7 +2231,7 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
 already_spent = commit.already_spent
 
 
-def pause_refusal(engagement: str, run_id: str, public_key: Path | None, verified_scope: dict[str, Any] | None = None) -> tuple[str, bool, str] | None:
+def pause_refusal(engagement: str, run_id: str, public_key: Path | None, verified_scope: dict[str, Any]) -> tuple[str, bool, str] | None:
     """Why a call of `run_id` is refused because a pause outlived the process that wrote it, or None when nothing holds it.
 
     The second value is True when the refusal only follows a pause, and False when the verified chain could not be
@@ -2242,7 +2242,7 @@ def pause_refusal(engagement: str, run_id: str, public_key: Path | None, verifie
     return pause_check(engagement, run_id, public_key, verified_scope)[0]
 
 
-def pause_check(engagement: str, run_id: str, public_key: Path | None, verified_scope: dict[str, Any] | None = None) -> tuple[tuple[str, bool, str] | None, int]:
+def pause_check(engagement: str, run_id: str, public_key: Path | None, verified_scope: dict[str, Any]) -> tuple[tuple[str, bool, str] | None, int]:
     """pause_refusal's answer, and the call's stop generation: the `halt` entries in the chain it read (commit.halts).
 
     run.execute hands the count to its commit, which refuses when a halt landed after it, lifted or not. The count is
