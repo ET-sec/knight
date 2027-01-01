@@ -730,7 +730,7 @@ markdown-it-py==4.2.0 \
     --hash=sha256:04a21681d6fbb623de53f6f364d352309d4094dd4194040a10fd51833e418d49 \
     --hash=sha256:9f7ebbcd14fe59494226453aed97c1070d83f8d24b6fc3a3bcf9a38092641c4a
     # via rich
-mcp==1.30.0 \
+mcp[cli]==1.30.0 \
     --hash=sha256:445414625fce5c295faa505bb11bacece661ab6f4028d57c935db57820b7a3e4 \
     --hash=sha256:666edb5009503e1047c9d60346a756f94b261f05cc2625f23d41c728ffc484d0
     # via snyk-agent-scan
@@ -1401,7 +1401,7 @@ pyjson5==2.0.1 \
     --hash=sha256:fd9f1cd76042d4157cfb4e6aa1bcfa4a20fdc1e5b29c3148e846c4c679ca65a8 \
     --hash=sha256:fe6516ff9ab94368c18ff8ac0ebdb53fac9e047da093d43e67d5e7cd98cdd0bf
     # via snyk-agent-scan
-pyjwt==2.15.1 \
+pyjwt[crypto]==2.15.1 \
     --hash=sha256:42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193 \
     --hash=sha256:4f259e80cdfb6b3fc18a7de51fd1ef9ec79652f25019bae68975ca2468a34df8
     # via mcp
@@ -1881,9 +1881,9 @@ shellingham==1.5.4 \
     --hash=sha256:7ecfff8f2fd72616f7481040475a65b2bf8af90a56c89140852d1120324e8686 \
     --hash=sha256:8dbca0739d487e5bd35ab3ca4b36e11c4078f3a234bfce294b0a0291363404de
     # via typer
-snyk-agent-scan==0.7.4 \
-    --hash=sha256:a804d4410e2297bb7d7ff5196688b3ab742394da662d9aff37b453d4fe8600dc \
-    --hash=sha256:cc07a72a8d64b7ed8e765823e5bb24a0a98e7098203b6178011f5e43c9a3f90a
+snyk-agent-scan==0.7.5 \
+    --hash=sha256:c5ae48a94b1efa991c32a58d65d1ec3038bc6cb479b31c318cea46299ebcf87d \
+    --hash=sha256:ff4fc9ee843c50b769e640d7687ea14f73ba1efd3b6ddbc9da6f243d3447f4c3
     # via -r requirements.in
 sse-starlette==3.6.0 \
     --hash=sha256:623151d6c20dc0eebf1b3379c27faae91fff883bac7ab6665f16f46440a88b3a \
