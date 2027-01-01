@@ -51,7 +51,7 @@ jobs:
   # check_shards took the new shape on main first, since the workflow guard judges each pull request with main's copy
   # of scripts/audit_workflows.py, which runs check_shards. Each shard
   # has the setup the tests need: the pinned OPA checked against its hash for the tests that run the gate, and Semgrep in an
-  # environment of its own for tests/test_semgrep.py. The shards are not required checks: the policy job needs them
+  # environment of its own for tests/test_semgrep.py. The shards are required checks, and the policy job needs them
   # and fails unless each one passed, on a pull request, in the daily run on main and in a run by hand alike. Each shard is
   # held to one template (scripts/check_repo.py shard_job): the setup steps in SHARD_SETUP, which the policy job has too,
   # then the pytest step, with only the module list free and no job key beyond runs-on, timeout-minutes, outputs and
@@ -678,7 +678,7 @@ jobs:
           tests/test_wrapper_live.py
           tests/test_wrapper_vectors.py
 
-  # The required check that stands for the unit test shards. It needs them and runs whatever they ended in, since a
+  # The required check that holds the unit test shards together. It needs them and runs whatever they ended in, since a
   # job skipped because a job it needs failed reports a skipped check, which GitHub counts as passed; its first step
   # fails unless each shard's result is exactly success and, from the counts the shards publish, they ran at least the
   # floor of tests in scripts/ci-floor.toml between them (scripts/facts.py gate_errors holds this step and the if).
@@ -997,7 +997,7 @@ jobs:
       # tests/live/test_ipv6_live.py first writes the families knight-egress and knight-lab carry, as Knight's own code
       # made them, then runs its IPv6 reach tests. The lab's IPv6 half is a unique local /64 on an internal bridge,
       # which the runner's Docker gives without host IPv6, so KNIGHT_EXPECT_LAB_IPV6 makes a lab without it fail.
-      - name: Live tests against the bundled lab, including the M1, M2 and M3 exit tests
+      - name: Live tests against the bundled lab, including the M1 exit test
         env:
           PYTHONPATH: src
           KNIGHT_LAB_TESTS: "1"
@@ -1009,7 +1009,6 @@ jobs:
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/test_lab.py
           tests/test_graph.py
           tests/test_m1_exit.py
-          tests/injection/test_m2_exit.py
           tests/live/test_ipv6_live.py
           tests/live/test_joust_live.py
           tests/live/test_image_look_live.py
@@ -1103,7 +1102,7 @@ jobs:
         run: docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify --profile joust down --remove-orphans
 
   # The second lab job: it runs the M5 live tests, and for now the existing live modules
-  # no doc ties to the lab job, so the required lab job stays under its minute budget. check_lab_list
+  # no doc ties to the lab job, so the first lab job stays under its minute budget. check_lab_list
   # holds this job to the pinned LAB_STEPS constant in scripts/check_repo.py, step for step and in
   # order, less the lab-only gVisor runtime tests it omits, and holds lab itself to the same constant, so the same edit
   # to both jobs is refused; the only differences allowed are this live step's name and module list and the capture
@@ -1260,7 +1259,7 @@ jobs:
           sudo grep "listening on" "$dir/tcpdump.log"
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
       # The M5 live tests join this list as parts 1, 1b, 2, 4 and 7 reach this job; the first of them are the M5 exit
-      # tests, tests/live/test_m5_exit.py. It also carries the existing live modules no doc ties to the required lab job,
+      # tests, tests/live/test_m5_exit.py. It also carries the existing live modules no doc ties to the first lab job,
       # so lab stays under its minute budget. The live retest test, tests/live/test_m3b_retest.py, ran here until it
       # moved on to lab-4, where the browser egress tests
       # left room when they went to lab-5, so this job records under the 2160 s warning line in scripts/lab-minutes.toml.
@@ -1287,7 +1286,6 @@ jobs:
           tests/live/test_m5_proxy_exit.py
           tests/live/test_m6_identity_exit.py
           tests/live/test_nmap_look_live.py
-          tests/live/test_zap_policies_sound_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -1527,7 +1525,7 @@ jobs:
           tests/live/test_subfinder_live.py
           tests/live/test_s3scanner_live.py
           tests/live/test_dnsx_live.py
-          tests/live/test_zap_policies_waits_live.py
+          tests/live/test_zap_policies_sound_live.py
           tests/live/test_grpcurl_live.py
           --durations=15
           -o faulthandler_timeout=900
@@ -1742,7 +1740,7 @@ jobs:
       # back to lab-2, where it had run before. Later the browser egress tests moved on to lab-5, and the retest test back here.
       # ZAP's API scan, the agents' and the crash point tests came here from
       # lab, once lab's live step had used 2483 of its 2520 seconds.
-      # nuclei's whole list ran here for one run, and stands in lab-7 now; the capture's live test came from lab-5.
+      # nuclei's whole list ran here for one run, and stands in lab-8 now; the capture's live test came from lab-5.
       - name: Live tests against the bundled lab, the ZAP, run, brief exit, garak probe, retest, agents and crash point tests
         env:
           PYTHONPATH: src
@@ -1764,7 +1762,6 @@ jobs:
           tests/test_guard.py
           tests/test_wrapper_live.py
           tests/live/test_staging_faults_live.py
-          tests/live/test_zap_policies_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -1970,7 +1967,7 @@ jobs:
       # Two modules moved here unchanged, so each lab job records under the
       # 2160 s warning line in scripts/lab-minutes.toml: the browser egress live tests from lab-4,
       # and the staging lab's live test of smugglex and the Web Cache Vulnerability Scanner from lab-3,
-      # which went on to lab-6. The callback server's live tests came from lab-3 when lab-6 did, and the witness's from lab.
+      # which went on to lab-6. The callback server's live tests came from lab-3 when lab-6 did.
       # The recording relay's live tests join them, beside the browser's own, and so
       # do the signed-in workflow browser's, whose frames hold a seeded account, so the step prints short
       # tracebacks (scripts/check_repo.py SHORT_TRACEBACK_MODULES).
@@ -1991,7 +1988,6 @@ jobs:
           tests/live/test_seed_live.py
           tests/live/test_smuggle_cache_https_live.py
           tests/live/test_ffuf_live.py
-          tests/live/test_witness_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -2193,9 +2189,9 @@ jobs:
           sudo grep "listening on" "$dir/tcpdump.log"
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
       # The live modules this job took: the guard's live counts from lab-2 and ZAP's callback scan from lab-4; and the static API
-      # map's own. The staging lab's live test of smugglex and the Web Cache Vulnerability Scanner went on to lab-7, and so did the M3
-      # exit test, which came from lab. The planner's came from lab-2, when the install of all tools grew to some 950 s. nuclei's whole list came from lab-7, and
-      # ZAP's look at a site without holes went to lab-2.
+      # map's own. The staging lab's live test of smugglex and the Web Cache Vulnerability Scanner went on to lab-7. The M3 exit test
+      # came from lab, and the planner's from lab-2, when the install of all tools grew to some 950 s. nuclei's whole list ran here
+      # and went to lab-8.
       - name: Live tests against the bundled lab, the callback scan, guard count and static API map tests
         env:
           PYTHONPATH: src
@@ -2210,8 +2206,8 @@ jobs:
           tests/live/test_api_map_live.py
           tests/live/test_m6_exit.py
           tests/test_plan.py
+          tests/test_m3_exit.py
           tests/live/test_broker_live.py
-          tests/live/test_nuclei_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -2260,7 +2256,7 @@ jobs:
 
   # The seventh lab job, a copy of lab-6 but for its live step's name and module list and its capture artifact's name, as
   # check_lab_list holds it. The staging lab's live tests of smugglex and the Web Cache Vulnerability Scanner came from
-  # lab-6. No lab job has room for the live tests that land next.
+  # lab-6.
   lab-7:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -2411,9 +2407,9 @@ jobs:
           for _ in $(seq 1 50); do sudo grep -q "listening on" "$dir/tcpdump.log" && break; sleep 0.2; done
           sudo grep "listening on" "$dir/tcpdump.log"
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
-      # The live modules this job took: the staging lab's live test of smugglex and the Web Cache Vulnerability Scanner and the M3
-      # exit test, from lab-6, and the loop's own.
-      - name: Live tests against the bundled lab, the staging smuggle and cache tests and the M3 exit test
+      # The live modules this job took: the staging lab's live test of smugglex and the Web Cache Vulnerability Scanner, from lab-6, and
+      # the loop's own.
+      - name: Live tests against the bundled lab, the staging smuggle and cache tests
         env:
           PYTHONPATH: src
           KNIGHT_LAB_TESTS: "1"
@@ -2423,7 +2419,6 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: >-
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/live/test_smuggle_cache_live.py
-          tests/test_m3_exit.py
           tests/live/test_loop_all_1_live.py
           --durations=15
           -o faulthandler_timeout=900
@@ -2457,6 +2452,221 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: capture-witness-lab-7
+          path: |
+            /var/lib/knight-witness/lab.pcap
+            /var/lib/knight-witness/tcpdump.log
+            ${{ runner.temp }}/joust/falco-alerts.json
+          if-no-files-found: ignore
+      - name: List every container with its status and Knight's labels, and the last 50 minutes of container events
+        if: always()
+        run: |
+          docker ps -a --format '{{.Names}} {{.Status}} {{.Label "knight.engagement"}} {{.Label "knight.call"}} {{.Label "knight.deadline"}}'
+          timeout 30 docker events --since 50m --until 0s --filter type=container || true
+      - name: Take the lab down
+        if: always()
+        run: docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify --profile joust down --remove-orphans
+
+  # The eighth lab job, a copy of lab-7 but for its live step's name and module list and its capture artifact's name, as
+  # check_lab_list holds it. The clock of the live step stopped two of the seven jobs in run 53044221926, and no sharing among
+  # seven left room, so five modules came here from lab, lab-3, lab-4, lab-5 and lab-6.
+  lab-8:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
+        with:
+          version: 1.23.0
+      # setup-opa checks no hash, so the opa it put on the path must be the
+      # release asset src/knight/opa.py pins for linux amd64 before anything runs it.
+      - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
+        run: |
+          want="$(grep -oE '"opa_linux_amd64": "[0-9a-f]{64}"' src/knight/opa.py | cut -d'"' -f4)"
+          test "$(printf '%s\n' "$want" | grep -cE '^[0-9a-f]{64}$')" -eq 1
+          echo "$want  $(command -v opa)" | sha256sum --check --strict -
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r requirements-dev.txt
+      # The CI runner marker (src/knight/ci.py marker_path), written as root before anything installs: the one lock
+      # hash knight tools install --accept-lock may consent to on this runner, read with knight tools lock-hash, the
+      # hash the consent screen shows. The live tests below install through a stand-in marker of their own
+      # (tests/livelab.py installed_tools), so no step in this job runs knight tools install.
+      - name: Write the CI runner marker as root, holding this checkout's lock hash
+        shell: bash
+        env:
+          PYTHONPATH: src
+        run: |
+          set -euo pipefail
+          hash="$(python -m knight.cli tools lock-hash)"
+          if ! [[ "$hash" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "knight tools lock-hash printed no lock hash, so no marker is written"
+            exit 1
+          fi
+          sudo install -d -m 0755 -o root -g root /etc/knight
+          printf '%s\n' "$hash" | sudo tee /etc/knight/ci-runner >/dev/null
+          sudo chmod 0644 /etc/knight/ci-runner
+          sudo chown root:root /etc/knight/ci-runner
+          echo "CI runner marker written for lock hash ${hash}"
+      - name: Install gVisor runsc on systrap (release and checksum pinned)
+        env:
+          # gVisor's GitHub release carries the same archive as its storage bucket (same SHA-256 and SHA-512),
+          # and a GitHub release is what the tool freshness check can follow.
+          RELEASE: release-20261123.1
+          SHA256: 95c23cd8eda66eab351717e5ee2b1a5703f848bb73ac855a7b281e1c6cd178e8
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+            curl -sSLo gvisor.tar.bz2 "https://github.com/google/gvisor/releases/download/${RELEASE}/gvisor-x86_64.tar.bz2"
+            echo "${SHA256}  gvisor.tar.bz2" | sha256sum -c -
+            # runsc and its sidecars from the pinned archive; never an unpinned download.
+            sudo tar -xjf gvisor.tar.bz2 -C /usr/bin runsc gvisor-bin
+            sudo /usr/bin/runsc install --download-sidecars=NEVER -- --platform=systrap
+            rm -f gvisor.tar.bz2
+          else
+            # Any other runner is provisioned ahead of this job: check, read-only, that runsc is there.
+            command -v runsc >/dev/null || { echo "runsc is not installed; a self-hosted runner is provisioned ahead of this job"; exit 1; }
+            docker info --format '{{json .Runtimes}}' | grep -q '"runsc"' || { echo "runsc is not a registered docker runtime on this runner"; exit 1; }
+          fi
+      # The capture witness. Docker gets an address range of this run's own, picked at random from
+      # 172.18.0.0 to 172.31.240.0 in /20 blocks and rerolled while a route already covers it, so a lab address is not
+      # fixed across runs; the capture below and the first witness test read the range. The runsc install step above edited daemon.json
+      # too and does not restart docker, so the pool is merged into the file it left and docker is restarted once, here,
+      # to read both edits, with one more try on a failure. Off a GitHub-hosted runner both steps only check, read-only.
+      - name: Give Docker an address range picked for this run
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+            # Whether a route on the runner already touches the range: every address or prefix on any route line counts.
+            taken() {
+            ip -4 route show | python -c '
+          import ipaddress, sys
+          want = ipaddress.ip_network(sys.argv[1])
+          seen = []
+          for line in sys.stdin:
+              for word in line.split():
+                  try:
+                      seen.append(ipaddress.ip_network(word))
+                  except ValueError:
+                      pass
+          sys.exit(0 if any(net.overlaps(want) for net in seen) else 1)
+          ' "$1"
+            }
+            for _ in $(seq 1 20); do
+              base="172.$((18 + RANDOM % 14)).$(( (RANDOM % 16) * 16 )).0/20"
+              if ! taken "$base"; then break; fi
+              echo "a route already covers ${base}; picking again"
+              base=""
+            done
+            test -n "$base" || { echo "no free /20 found in 172.18.0.0 to 172.31.240.0 after 20 picks"; exit 1; }
+            sudo jq --arg base "$base" '. + {"default-address-pools": [{"base": $base, "size": 24}]}' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.new >/dev/null
+            sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
+            echo "Docker address pool for this run: ${base}"
+            # Docker as it stands before the restart: if runsc install restarted it, this start time falls in the gVisor step.
+            sudo systemctl show docker.service -p ActiveEnterTimestamp -p ExecMainPID
+            if ! sudo systemctl restart docker; then
+              sudo systemctl status docker.service --no-pager -l || true
+              sudo journalctl -u docker.service -n 60 --no-pager || true
+              echo "docker restart needed a second try"
+              sudo systemctl reset-failed docker.service
+              sleep 5
+              if ! sudo systemctl restart docker; then
+                sudo systemctl status docker.service --no-pager -l || true
+                sudo journalctl -u docker.service -n 60 --no-pager || true
+                echo "docker restart failed twice"
+                exit 1
+              fi
+            fi
+            # ActiveEnterTimestamp and ExecMainPID change if the restart took effect. NRestarts counts restarts systemd made
+            # itself: above 0 means Docker crashed and came back (Restart=always), worth knowing for flakes.md row 28;
+            # reset-failed also zeroes it.
+            sudo systemctl show docker.service -p ActiveEnterTimestamp -p ExecMainPID -p NRestarts
+            docker info >/dev/null
+            docker info --format '{{json .Runtimes}}' | grep -q '"runsc"' || { echo "runsc runtime is not registered after the restart"; exit 1; }
+            # The address pool is exactly the /20 this run picked and the only one: the whole output is compared.
+            test "$(docker info --format '{{range .DefaultAddressPools}}{{.Base}} {{end}}')" = "$base " || { echo "the docker address pools are not exactly the ${base} this run picked"; exit 1; }
+            echo "KNIGHT_WITNESS_RANGE=${base}" >> "$GITHUB_ENV"
+          else
+            # Any other runner is provisioned ahead of this job: read its address pool, read-only, with no privileged call,
+            # no restart and nothing from its Docker journal sent to GitHub.
+            pools="$(docker info --format '{{range .DefaultAddressPools}}{{.Base}} {{end}}')"
+            test -n "$pools" || { echo "no docker address pool is configured; a self-hosted runner is provisioned ahead of this job"; exit 1; }
+            # Exactly one pool: the witness filter takes one range, and two joined would name none.
+            set -- $pools
+            test "$#" -eq 1 || { echo "this runner has $# docker address pools, not exactly one; a self-hosted runner is provisioned ahead of this job with one"; exit 1; }
+            base="$1"
+            echo "KNIGHT_WITNESS_RANGE=${base}" >> "$GITHUB_ENV"
+          fi
+      # The witness itself: one tcpdump on the runner host's own network namespace, outside every container and
+      # outside Knight's code (the runner user has sudo, so it is not out of reach of the CI user). -i any should see
+      # each container's own interface and survive the lab going down and up; the first lab run settles it (decision
+      # 0037, Consequences). -s 128 keeps headers and little payload; -U --nano writes every packet at once with
+      # nanosecond stamps, so a test can read the growing file; -Z root keeps the file root's, readable by the test
+      # user and writable by no one else. The filter is the lab range alone. The versions below read at a glance when
+      # the runner image changes.
+      - name: Start the capture witness on the runner's own network namespace, outside every container
+        run: |
+          set -euo pipefail
+          dir=/var/lib/knight-witness
+          sudo install -d -m 0755 -o root -g root "$dir"
+          command -v tcpdump >/dev/null || { sudo apt-get update -qq && sudo apt-get install --yes --no-install-recommends tcpdump; }
+          . /etc/os-release && echo "runner: ${PRETTY_NAME} (image ${ImageOS:-unknown} ${ImageVersion:-unknown}); kernel $(uname -r)"
+          docker --version
+          tcpdump --version 2>&1 | head -3
+          sudo sh -c 'nohup tcpdump -i any -n -p -U -B 32768 -s 128 --nano -Z root -w "$1/lab.pcap" "net $2" >"$1/tcpdump.log" 2>&1 & echo $! >"$1/tcpdump.pid"' sh "$dir" "$KNIGHT_WITNESS_RANGE"
+          for _ in $(seq 1 50); do sudo grep -q "listening on" "$dir/tcpdump.log" && break; sleep 0.2; done
+          sudo grep "listening on" "$dir/tcpdump.log"
+          echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
+      # The live modules this job took: the M2 exit test from lab, ZAP's longer policies from lab-3 and its quick ones from lab-4, the
+      # witness's own from lab-5 and nuclei's whole list from lab-6. ZAP's two share one image, which the job builds once.
+      - name: Live tests against the bundled lab, the M2 exit test, the witness, nuclei's list and ZAP's policies
+        env:
+          PYTHONPATH: src
+          KNIGHT_LAB_TESTS: "1"
+          KNIGHT_EXPECT_LAB_IPV6: "1"
+          KNIGHT_JOUST_TESTS: "1"
+          KNIGHT_SHARD_COUNT: "1"
+          PYTHONUNBUFFERED: "1"
+        run: >-
+          timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/injection/test_m2_exit.py
+          tests/live/test_witness_live.py
+          tests/live/test_zap_policies_live.py
+          tests/live/test_zap_policies_waits_live.py
+          tests/live/test_nuclei_live.py
+          --durations=15
+          -o faulthandler_timeout=900
+      # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
+      # capture that left no count, whatever the live tests did.
+      - name: Stop the capture witness, and fail if it dropped a packet
+        if: always()
+        run: |
+          dir=/var/lib/knight-witness
+          pid="$(sudo cat "$dir/tcpdump.pid" 2>/dev/null || true)"
+          if [ -z "$pid" ]; then echo "no capture was started, so there is no witness"; exit 1; fi
+          sudo kill -INT "$pid" || true
+          for _ in $(seq 1 50); do sudo kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+          sudo ls -l "$dir"
+          sudo cat "$dir/tcpdump.log"
+          if sudo grep -Eq '^[1-9][0-9]* packets dropped by kernel' "$dir/tcpdump.log"; then echo "the capture dropped packets, so it cannot witness"; exit 1; fi
+          if ! sudo grep -Eq '^0 packets dropped by kernel' "$dir/tcpdump.log"; then echo "the capture printed no drop count, so it cannot vouch for what it saw"; exit 1; fi
+      # The live Joust test copies Falco's whole alert file into its own pytest folder before it removes the Falco
+      # service, since the lab is down by the end of the live step. When the job failed, this step copies that file out
+      # of pytest's temporary root, which it names as pytest does, and the artifact below keeps it. A job whose live
+      # tests never started Falco finds no file and keeps none.
+      - name: Copy Falco's alert file out when the job failed
+        if: failure()
+        run: |
+          root="$(python -c 'import getpass, pathlib, tempfile; print(pathlib.Path(tempfile.gettempdir(), "pytest-of-" + getpass.getuser()))')"
+          mkdir -p "$RUNNER_TEMP/joust"
+          find "$root" -name falco-alerts.json -type f -exec cp {} "$RUNNER_TEMP/joust/" \; || true
+      # The capture is kept only when the job failed, so a red run can be read packet by packet.
+      - name: Keep the capture when the job failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: capture-witness-lab-8
           path: |
             /var/lib/knight-witness/lab.pcap
             /var/lib/knight-witness/tcpdump.log

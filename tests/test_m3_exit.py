@@ -30,7 +30,7 @@ Knight's side sent while the replay calls of tests 1 and 2 ran went only to the
 address the chain says the gate approved, on the call's port. A laptop without a capture
 skips that part; in the CI lab job an unset capture fails the test.
 
-Runs with KNIGHT_LAB_TESTS=1 and Docker; CI runs it in the `lab` job. Each
+Runs with KNIGHT_LAB_TESTS=1 and Docker; CI runs it in the `lab-6` job. Each
 test signs the lab scope under an engagement id of its own.
 """
 

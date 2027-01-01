@@ -2,14 +2,14 @@
 
 The exit criterion of the recorded advisor attacks ends with "the
 required-check count is unchanged". Every job in .github/workflows/ci.yml is
-either a required check on main or one of the unit test shards the required
-`policy` job needs (config/facts.yaml, `required_checks`), and scripts/facts.py
-counts that fact as the ci.yml jobs outside `policy`'s needs. The count is eleven
-since the seventh lab job lab-7 landed, and AGENTS.md names the eleven jobs beside the
+a required check on main, the unit test shards too (config/facts.yaml,
+`required_checks`), and scripts/facts.py
+counts that fact as the jobs of ci.yml. The count is seventeen
+since the eighth lab job lab-8 landed, and AGENTS.md names the seventeen jobs beside the
 `required_checks` marker. The recorded attacks run in those shards, which
 between them name every test module under tests/, so they add no check.
 
-The shards are not required checks of their own, so `policy` stands for them:
+`policy` stands for the shards as well, beside their own checks:
 it runs with `if: always()`, since a job skipped because a job it needs failed
 is a skipped check, which GitHub counts as passed, and its first step fails
 unless every shard's result is exactly success (scripts/facts.py
@@ -55,11 +55,12 @@ GUARD = FOLDER / "workflow-guard.yml"
 NEGATIVE = Path(__file__).resolve().parent / "data" / "workflow-pull-request.yml"
 
 # The required checks, by the name GitHub gives each one (lab-2
-# is the second lab job; lab-3 the third; lab-4 the fourth; lab-5 the fifth; lab-6 the sixth; lab-7 the seventh).
-BEFORE = ("policy", "lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7", "repo-checks", "secrets", "workflow-audit")
-# The unit test shards the policy job needs, which are not required checks of their own.
+# is the second lab job; lab-3 the third; lab-4 the fourth; lab-5 the fifth; lab-6 the sixth; lab-7 the seventh;
+# lab-8 the eighth).
+BEFORE = ("policy", "lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7", "lab-8", "repo-checks", "secrets", "workflow-audit")
+# The unit test shards the policy job needs, required checks as well.
 SHARDS = ("unit-1", "unit-2", "unit-3", "unit-4", "unit-5")
-WORDS = {"eleven": 11}
+WORDS = {"seventeen": 17}
 
 # The one place a ci.yml job reads the schedule: the freshness flag of check_repo.py.
 FRESHNESS_FLAG = ("repo-checks", "${{ github.event_name == 'schedule' && '--strict-freshness' || '' }}")
@@ -86,12 +87,13 @@ def test_ci_has_the_ten_jobs_the_docs_count() -> None:
     ci = workflows.load(CI)
     facts = facts_module()
     word, named = agents_line()
-    assert named == BEFORE
-    assert WORDS[word] == len(BEFORE)
+    assert named == BEFORE + SHARDS
+    assert WORDS[word] == len(BEFORE) + len(SHARDS)
     assert set(ci["jobs"]) == set(BEFORE) | set(SHARDS)
     assert facts.gate_needs(ci) == list(SHARDS)
     assert facts.ci_check_names(ci) == set(BEFORE)
-    assert facts.count("required_ci_jobs") == len(BEFORE)
+    assert facts.ci_job_names(ci) == set(BEFORE) | set(SHARDS)
+    assert facts.count("required_ci_jobs") == len(BEFORE) + len(SHARDS)
     fact = yaml.safe_load((REPO / "config/facts.yaml").read_text(encoding="utf-8"))["facts"]["required_checks"]
     assert (fact["format"], fact["source"]) == ("word", {"count": "required_ci_jobs"})
     assert facts.render({"format": "word", "value": facts.read_source(fact["source"])}) == word
@@ -128,7 +130,7 @@ def test_a_shard_dropped_from_policys_needs_fails_the_check() -> None:
         dropped = _policy(ci, needs=[s for s in SHARDS if s != shard])
         # The gate step still reads the dropped shard, which policy no longer waits for.
         assert any("first step" in e for e in facts.gate_errors(dropped)), shard
-        # And the dropped shard now counts as a required check that the ruleset does not hold.
+        # And the workflow guard now waits for the dropped shard itself, since policy no longer does.
         assert facts.ci_check_names(dropped) == set(BEFORE) | {shard}, shard
 
 

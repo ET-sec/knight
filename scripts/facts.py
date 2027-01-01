@@ -19,8 +19,8 @@ python scripts/facts.py --list    print each fact, its value and its source
 python scripts/facts.py --ruleset compare the ci.yml jobs with the required
                                   checks of the protect-main ruleset on GitHub
                                   (needs gh; the ruleset lives outside the repo);
-                                  the jobs the policy job needs are not required
-                                  checks, since policy fails unless each passed,
+                                  every ci.yml job is one, the unit test shards
+                                  too, and policy fails unless each of them passed,
                                   on a pull request as on every other run
 
 scripts/check_repo.py runs the check on every pull request and commit.
@@ -268,7 +268,7 @@ def count(what: str):
         return sum(len(re.findall(r"^test_", p.read_text(encoding="utf-8"), re.MULTILINE))
                    for p in (ROOT / n for n in tracked.matching(ROOT, "policy/*_test.rego")))
     if what == "required_ci_jobs":
-        return len(required_jobs(load_ci()))
+        return len(load_ci()["jobs"])
     if what == "profiles":
         return len(tracked.matching(ROOT, "profiles/*/*.yaml"))
     if what == "trust_root_tools":
@@ -578,8 +578,7 @@ def run(fix: bool = False, tag: bool = False) -> list[str]:
 
 # The required job that stands for the unit test shards: it needs them, runs whatever they ended in, and its first
 # step fails unless each ended in success and between them they ran at least the floor of tests in FLOOR_FILE. The
-# jobs it needs are not required checks of their own (owner, 2026-11-04: "a final check still called policy, so your
-# GitHub merge protection doesn't change"). The step reads no event: the shards run on a pull request as on every other run.
+# rule on main asks for the shards by name as well, as for every ci.yml job. The step reads no event: the shards run on a pull request as on every other run.
 GATE = "policy"
 GATE_STEP_NAME = "Every unit test shard this job needs passed, and between them they ran at least the floor of tests"
 # The floor lives in its own file, read by name, and the gate step's floor line must carry the same number; the last
@@ -607,7 +606,8 @@ def gate_needs(ci: dict) -> list[str]:
 
 
 def required_jobs(ci: dict) -> dict:
-    """The ci.yml jobs that are required checks on main: every job but those the policy job needs."""
+    """The ci.yml jobs whose checks the workflow guard waits for: every job but those the policy job needs, since policy
+    fails unless each of those passed. The rule on main asks for all of them (ci_job_names)."""
     needed = set(gate_needs(ci))
     return {jid: job for jid, job in ci["jobs"].items() if jid not in needed}
 
@@ -750,8 +750,13 @@ def check_name_errors(jobs: dict) -> list[str]:
 
 
 def ci_check_names(ci: dict) -> set[str]:
-    """The name GitHub gives each required job's check: its `name:`, else its id."""
+    """The name GitHub gives the check of each job in required_jobs: its `name:`, else its id."""
     return {job.get("name", jid) if isinstance(job, dict) else jid for jid, job in required_jobs(ci).items()}
+
+
+def ci_job_names(ci: dict) -> set[str]:
+    """The name GitHub gives the check of every ci.yml job, the unit test shards too. Each is a required check on main."""
+    return {job.get("name", jid) if isinstance(job, dict) else jid for jid, job in ci["jobs"].items()}
 
 
 WORKFLOWS = ".github/workflows/*.y*ml"
@@ -789,7 +794,7 @@ def other_workflow_errors(ci: dict, tree: Tree | None = None) -> list[str]:
     and the guard's last step, scripts/guard_checks.py, fails on it. The workflows are
     those of `tree`, by default this repository.
     """
-    required = {str(n).casefold() for n in ci_check_names(ci)}
+    required = {str(n).casefold() for n in ci_job_names(ci)}
     errors: list[str] = []
     tree = tree or Tree(ROOT)
     for file in tracked.match(tree.names(), WORKFLOWS):
@@ -869,15 +874,13 @@ def trigger_errors(tree: Tree | None = None) -> list[str]:
 
 
 def check_ruleset() -> list[str]:
-    """The required_checks fact assumes every ci.yml job is either required on main or needed by the policy job,
-    which passes only when each job it needs passed. The ruleset may also require the GUARD check, which GUARD_FILE
-    reports from main and no ci.yml job may."""
+    """The required_checks fact counts every ci.yml job, so the ruleset must ask for each of them by name. It may also
+    require the GUARD check, which GUARD_FILE reports from main and no ci.yml job may."""
     try:
         ci = load_ci()
     except FactError as exc:
         return [str(exc)]
-    jobs = ci_check_names(ci)
-    needed = {job.get("name", jid) if isinstance(job, dict) else jid for jid, job in ci["jobs"].items()} - jobs
+    jobs = ci_job_names(ci)
     out = subprocess.run(["gh", "api", "repos/{owner}/{repo}/rules/branches/main"],
                          capture_output=True, text=True, timeout=60, cwd=ROOT, check=False)
     if out.returncode:
@@ -885,10 +888,8 @@ def check_ruleset() -> list[str]:
     required = {c["context"] for r in json.loads(out.stdout) if r["type"] == "required_status_checks"
                 for c in r["parameters"]["required_status_checks"]}
     errors = gate_errors(ci) + other_workflow_errors(ci)
-    errors += [f"ci.yml job {j} is neither a required check on main nor in the {GATE} job's needs" for j in sorted(jobs - required)]
-    errors += [f"required check {c} is a job the {GATE} job needs, which the required_checks fact leaves out"
-               for c in sorted(required & needed)]
-    errors += [f"required check {c} is not a ci.yml job" for c in sorted(required - jobs - needed - {GUARD})]
+    errors += [f"ci.yml job {j} is not a required check on main" for j in sorted(jobs - required)]
+    errors += [f"required check {c} is not a ci.yml job" for c in sorted(required - jobs - {GUARD})]
     return errors
 
 

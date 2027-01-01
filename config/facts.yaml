@@ -602,16 +602,15 @@ facts:
     untagged:
       - '\b(\d+) policy tests'
   required_checks:
-    # Every job in ci.yml is either a required check in the protect-main ruleset or a unit test shard that the
-    # required policy job needs. The policy job runs whatever the shards ended in, and its first step fails unless
-    # each one passed, on a pull request as on every other run. So the shards are not required checks of their own, and this counts only the
-    # required jobs (scripts/facts.py gate_errors, check_ruleset).
+    # Every job in ci.yml is a required check in the protect-main ruleset, the unit test shards too, so this counts the
+    # jobs. The policy job needs the shards: it runs whatever they ended in, and its first step fails unless each one passed,
+    # on a pull request as on every other run (scripts/facts.py gate_errors, check_ruleset).
     format: word
     source: {count: required_ci_jobs}
     untagged:
-      - '\b(two|three|four|five|six|seven|eight|nine|ten|eleven) (?:required |CI )*(?:checks|CI jobs)\b'
-      - '\b(two|three|four|five|six|seven|eight|nine|ten) green continuous integration'
-      - '\bAll (two|three|four|five|six|seven|eight|nine|ten) are required checks'
+      - '\b(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen) (?:required |CI )*(?:checks|CI jobs)\b'
+      - '\b(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen) green continuous integration'
+      - '\bAll (two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen) are required checks'
 
   # Catalog and profiles
   catalog_tools:

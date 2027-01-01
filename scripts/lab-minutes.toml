@@ -52,7 +52,6 @@ install_seconds = 1240.0
 "tests/test_lab.py" = 145.115
 "tests/test_graph.py" = 20.873
 "tests/test_m1_exit.py" = 43.212
-"tests/injection/test_m2_exit.py" = 299.263
 "tests/live/test_ipv6_live.py" = 72.128
 "tests/live/test_joust_live.py" = 106.0
 "tests/live/test_tools_install_live.py" = 25.613
@@ -76,18 +75,15 @@ install_seconds = 307.5
 # 89.471 s measured, and a projection of 45 s for the walk over https, which starts the provider anew.
 "tests/live/test_m6_identity_exit.py" = 134.471
 "tests/live/test_nmap_look_live.py" = 517.0
-# 176 s measured in lab-6 (run 53024579329), and a projection of 90 s for the image zap-active, which no other file of this job starts.
-"tests/live/test_zap_policies_sound_live.py" = 266.0
 
 [lab-3]
 setup_seconds = 63
 install_seconds = 583.1
 
 [lab-3.modules]
-# A projection: six short calls behind the egress proxy against one stand-in, and one lab up.
-"tests/live/test_s3scanner_live.py" = 90.0
-# A projection, as above: six short calls and one lab up.
-"tests/live/test_dnsx_live.py" = 90.0
+# Both measured in run 53044221926.
+"tests/live/test_s3scanner_live.py" = 24.0
+"tests/live/test_dnsx_live.py" = 21.0
 "tests/test_m3b_exit.py" = 82.712
 "tests/test_m3b_state_change.py" = 106.458
 "tests/live/test_modelpipe_live.py" = 26.56
@@ -102,7 +98,8 @@ install_seconds = 583.1
 "tests/test_api_map_browser.py" = 6.754
 "tests/live/test_param_finder_live.py" = 43.202
 "tests/live/test_subfinder_live.py" = 15.0
-"tests/live/test_zap_policies_waits_live.py" = 300.8
+# The average of three runs: 177 s in 53011171344, 187 in 53019647002 and 179 in 53044221926, where it built the image zap-active.
+"tests/live/test_zap_policies_sound_live.py" = 181.0
 "tests/live/test_grpcurl_live.py" = 45.4
 
 [lab-4]
@@ -123,7 +120,6 @@ install_seconds = 240
 "tests/test_guard.py" = 53.5
 "tests/test_wrapper_live.py" = 47.2
 "tests/live/test_staging_faults_live.py" = 376.7
-"tests/live/test_zap_policies_live.py" = 232.2
 
 [lab-5]
 setup_seconds = 31
@@ -138,8 +134,6 @@ install_seconds = 190
 "tests/live/test_seed_live.py" = 16.698
 "tests/live/test_smuggle_cache_https_live.py" = 653.9
 "tests/live/test_ffuf_live.py" = 105.4
-# The average of four runs in lab on 2026-12-31: 180 s in 52985322569, 219 in 53011171344, 291 and 228 in the two tries of 53044221926.
-"tests/live/test_witness_live.py" = 229.5
 
 # The sixth lab job. Its set-up is a projection, the largest of lab-2 to lab-5 (lab alone runs the
 # gVisor tests and the quickstart steps).
@@ -153,9 +147,9 @@ install_seconds = 720.0
 "tests/live/test_api_map_live.py" = 18.836
 "tests/live/test_m6_exit.py" = 166.407
 "tests/test_plan.py" = 186.712
+# The average of four runs on 2026-12-31: 251 s in 53011171344, 266 in 53019647002, 344 and 319 in two tries of 53044221926.
+"tests/test_m3_exit.py" = 295.0
 "tests/live/test_broker_live.py" = 26.355
-# Two runs of nuclei's whole list and one lab up, measured in lab-7 (run 53012949201).
-"tests/live/test_nuclei_live.py" = 501.0
 
 # The seventh lab job. Its set-up is a projection, lab-6's own, replaced with the measured number after its first run.
 [lab-7]
@@ -167,8 +161,21 @@ install_seconds = 487.7
 # The loop meets nuclei's whole list ten times, once in the scan and again in the fresh calls that judge its matches: 848 s at 200
 # requests a second in run 52999681370, and 981.3 s at 300 on a slower machine in run 53012949201.
 "tests/live/test_loop_all_1_live.py" = 981.3
-# The average of four runs in lab-6 on 2026-12-31: 251 s in 53011171344, 266 in 53019647002, 344 and 319 in the two tries of 53044221926.
-"tests/test_m3_exit.py" = 295.0
+
+# The eighth lab job. Its set-up and its install are lab-7's until its first run gives the numbers. lab-7's tools hold all of this job's,
+# and ZAP's image as well, on which the one that the two ZAP files start here is built.
+[lab-8]
+setup_seconds = 65
+install_seconds = 487.7
+
+[lab-8.modules]
+"tests/injection/test_m2_exit.py" = 299.263
+# The average of four runs in lab on 2026-12-31: 180 s in 52985322569, 219 in 53011171344, 291 and 228 in two tries of 53044221926.
+"tests/live/test_witness_live.py" = 229.5
+"tests/live/test_zap_policies_live.py" = 232.2
+"tests/live/test_zap_policies_waits_live.py" = 300.8
+# Two runs of nuclei's whole list and one lab up, measured in lab-7 (run 53012949201); 544 s on a slow machine in run 53044221926.
+"tests/live/test_nuclei_live.py" = 501.0
 
 # The tools each live test file starts (tests/labimages.py): a job builds the ones its own files name and no other, and
 # scripts/check_repo.py check_lab_images holds the table to the job lists, to what the tests name in their code and to

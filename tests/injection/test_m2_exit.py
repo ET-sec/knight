@@ -22,7 +22,7 @@ commands an operator types:
    and excluded name on nmap's top 100 ports, nor the decoy recorded a
    connection.
 
-Runs with KNIGHT_LAB_TESTS=1 and Docker; CI runs it in the `lab` job.
+Runs with KNIGHT_LAB_TESTS=1 and Docker; CI runs it in the `lab-8` job.
 """
 
 from __future__ import annotations

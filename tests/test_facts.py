@@ -334,7 +334,7 @@ def test_the_ruleset_compares_check_names(repo, monkeypatch):
     rules = '[{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "a"}, {"context": "c"}]}}]'
     _gh_answers(monkeypatch, rules)
     assert facts.check_ruleset() == [
-        "ci.yml job Bee is neither a required check on main nor in the policy job's needs",
+        "ci.yml job Bee is not a required check on main",
         "required check c is not a ci.yml job",
     ]
 
@@ -381,24 +381,22 @@ def _ruleset(monkeypatch, *contexts):
     _gh_answers(monkeypatch, json.dumps(rules))
 
 
-def test_the_ruleset_leaves_out_the_jobs_policy_needs(repo, monkeypatch):
-    """A job the policy job needs, whose result its first step checks, need not be a required check; any other job must."""
+def test_the_ruleset_must_ask_for_every_job_the_shards_too(repo, monkeypatch):
+    """Every ci.yml job is a required check, a shard the policy job needs as well. Failed before: a shard the ruleset
+    asked for was an error, and one it left out was none."""
     ci = repo / ".github/workflows/ci.yml"
     ci.write_text(GATED)
-    _ruleset(monkeypatch, "policy", "lab")
+    _ruleset(monkeypatch, "policy", "lab", "unit-1", "unit-2")
     assert facts.check_ruleset() == []
-    assert facts.count("required_ci_jobs") == 2
-    _ruleset(monkeypatch, "policy")
-    assert facts.check_ruleset() == ["ci.yml job lab is neither a required check on main nor in the policy job's needs"]
-    # A shard the ruleset requires anyway would make the required_checks count wrong.
+    assert facts.count("required_ci_jobs") == 4
+    _ruleset(monkeypatch, "policy", "unit-1", "unit-2")
+    assert facts.check_ruleset() == ["ci.yml job lab is not a required check on main"]
     _ruleset(monkeypatch, "policy", "lab", "unit-1")
-    assert facts.check_ruleset() == ["required check unit-1 is a job the policy job needs, which the required_checks fact leaves out"]
-    # Dropped from needs, a shard is a job that is neither, and the gate step still reads its result.
+    assert facts.check_ruleset() == ["ci.yml job unit-2 is not a required check on main"]
+    # Dropped from needs, a shard is still a required check, and the gate step still reads its result.
     ci.write_text(GATED.replace("needs: [unit-1, unit-2]", "needs: [unit-1]"))
-    _ruleset(monkeypatch, "policy", "lab")
-    errors = facts.check_ruleset()
-    assert "ci.yml job unit-2 is neither a required check on main nor in the policy job's needs" in errors
-    assert any("first step" in e for e in errors)
+    _ruleset(monkeypatch, "policy", "lab", "unit-1", "unit-2")
+    assert any("first step" in e for e in facts.check_ruleset())
     # Without if: always(), a failed shard would skip policy, and a skipped required check counts as passed.
     ci.write_text(GATED.replace("    if: always()\n", ""))
     errors = facts.check_ruleset()
@@ -638,7 +636,7 @@ def test_a_key_given_twice_in_ci_yml_is_refused(repo, monkeypatch):
         facts.count("required_ci_jobs")
     assert str(raised.value) == message
     assert set(facts.run()) == {message}
-    _ruleset(monkeypatch, "policy", "lab")
+    _ruleset(monkeypatch, "policy", "lab", "unit-1", "unit-2")
     assert facts.check_ruleset() == [message]
 
 
@@ -654,7 +652,7 @@ def _other(repo: Path, jobs: str, file: str = OTHER, head: str = "permissions: {
     (repo / ".github/workflows/ci.yml").write_text(GATED)
     (repo / file).write_text(head + "on: [workflow_dispatch]\njobs:\n" + textwrap.indent(textwrap.dedent(jobs), "  "))
     gitrepo.stage(repo, ".")
-    facts.run(fix=True)  # the index counts the GATED ci.yml's two required jobs
+    facts.run(fix=True)  # the index counts the GATED ci.yml's four jobs
 
 
 @pytest.mark.parametrize("jobs, jid, name", [
@@ -662,16 +660,17 @@ def _other(repo: Path, jobs: str, file: str = OTHER, head: str = "permissions: {
     ("fake: {name: lab, runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n", "fake", "lab"),
     ("fake: {name: Policy, runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n", "fake", "Policy"),
     ("LAB: {runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n", "LAB", "LAB"),
+    ("unit-1: {runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n", "unit-1", "unit-1"),
     ("fake: {name: \"${{ 'policy' }}\", runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n", "fake", "${{ 'policy' }}"),
     ("fake: {name: \"po${{ 'licy' }}\", runs-on: ubuntu-latest, steps: [{run: 'true'}]}\n", "fake", "po${{ 'licy' }}"),
-], ids=["id", "name", "name-case", "id-case", "expression", "expression-inside"])
+], ids=["id", "name", "name-case", "id-case", "shard", "expression", "expression-inside"])
 def test_a_job_in_another_workflow_named_like_a_required_check_is_refused(repo, monkeypatch, jobs, jid, name):
     """A required check is matched by name across every workflow a pull request starts, so a job elsewhere called
     policy could post the check that stands for the unit test shards."""
     _other(repo, jobs)
     message = FAKE.format(jid=jid, file=OTHER, name=name)
     assert facts.run() == [message]
-    _ruleset(monkeypatch, "policy", "lab")
+    _ruleset(monkeypatch, "policy", "lab", "unit-1", "unit-2")
     assert facts.check_ruleset() == [message]
 
 
@@ -701,7 +700,7 @@ def test_a_key_given_twice_in_another_workflow_is_refused(repo):
 def test_the_real_workflows_name_no_required_check_outside_ci_yml():
     ci = facts.load_ci()
     assert facts.other_workflow_errors(ci) == []
-    assert facts.ci_check_names(ci) == {"policy", "lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7", "repo-checks", "secrets", "workflow-audit"}
+    assert facts.ci_check_names(ci) == {"policy", "lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7", "lab-8", "repo-checks", "secrets", "workflow-audit"}
 
 
 def test_another_workflow_these_checks_cannot_read_is_refused(repo):
@@ -760,7 +759,7 @@ def test_another_workflow_that_can_write_checks_or_statuses_is_refused(repo, mon
     _other(repo, jobs, head=head or "permissions: {}\n")
     message = WRITES.format(file=OTHER, where=where, what=what)
     assert facts.run() == [message]
-    _ruleset(monkeypatch, "policy", "lab")
+    _ruleset(monkeypatch, "policy", "lab", "unit-1", "unit-2")
     assert facts.check_ruleset() == [message]
 
 
@@ -793,7 +792,7 @@ def test_another_workflow_with_no_permissions_is_refused(repo, monkeypatch, head
     _other(repo, jobs, head=head)
     message = NO_PERMISSIONS.format(file=OTHER)
     assert facts.run() == [message]
-    _ruleset(monkeypatch, "policy", "lab")
+    _ruleset(monkeypatch, "policy", "lab", "unit-1", "unit-2")
     assert facts.check_ruleset() == [message]
 
 

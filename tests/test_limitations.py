@@ -2604,7 +2604,7 @@ def test_known_gaps_names_a_run_of_ci_by_hand_on_a_pull_requests_branch(monkeypa
     stands while the guard still takes such a run."""
     gap, effect, closed = _row_with(_gap_rows(), "by hand on a pull request's branch")
     for phrase in ("`workflow_dispatch`", "that branch's own `ci.yml`", "head commit", "main's rules never judged",
-                   "`policy`, `repo-checks`, `secrets`, `workflow-audit`, `lab`, `lab-2`, `lab-3`, `lab-4`, `lab-5`, `lab-6` and `lab-7`",
+                   "`policy`, `repo-checks`, `secrets`, `workflow-audit`, `lab`, `lab-2`, `lab-3`, `lab-4`, `lab-5`, `lab-6`, `lab-7`, `lab-8` and the unit test shards `unit-1` to `unit-5`",
                    "`scripts/guard_checks.py` `_legitimate`", "whatever its event", "write access",
                    "for `main` only", "docs/maintenance.md"):
         assert phrase in effect, phrase
@@ -7781,7 +7781,7 @@ def test_the_k_of_n_row_and_the_ai_page_name_the_pyrit_exit_test_in_lab_3() -> N
     jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]
     live = {name: {word for step in jobs[name]["steps"] if isinstance(step, dict) and (step.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1"
                    for word in shlex.split(step.get("run") or "") if word.endswith(".py")}
-            for name in ("lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7")}
+            for name in ("lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7", "lab-8")}
     assert [name for name, mods in live.items() if "tests/live/test_m5_canary_exit.py" in mods] == ["lab-3"], live
     assert [name for name, mods in live.items() if "tests/live/test_m5_exit.py" in mods] == ["lab-2"], live
     gap, effect, closed = _row_with(_gap_rows(), "Model-dependent findings")
@@ -7923,7 +7923,7 @@ def test_the_harmful_content_row_says_each_weakness_is_found_live_and_verified_i
     jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]
     live = {name: {word for step in jobs[name]["steps"] if isinstance(step, dict) and (step.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1"
                    for word in shlex.split(step.get("run") or "") if word.endswith(".py")}
-            for name in ("lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7")}
+            for name in ("lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7", "lab-8")}
     assert [name for name, mods in live.items() if "tests/live/test_m5_harmful_exit.py" in mods] == ["lab-3"], live
     gap, effect, closed = _row_with(_gap_rows(), "The jailbreak and system prompt leak are verified ten of ten in process only")
     assert gap == "The jailbreak and system prompt leak are verified ten of ten in process only"
@@ -10158,15 +10158,6 @@ def test_the_rows_on_a_scope_signed_again_and_on_the_key_file_alone_say_what_is_
         assert phrase in effect, phrase
     _gap, effect, _closed = _row_with(_gap_rows(), "A pause by the operator seldom writes a failure class, and one class is never written")
     assert "whose scope was signed again while it got ready" in effect
-
-
-def test_limitations_says_a_red_lab_job_beside_lab_stops_no_merge_by_itself() -> None:
-    """Three live modules left `lab`, the one lab job GitHub's rule on main asks for, so the row says
-    what a red in the other lab jobs does not stop, and who reads them."""
-    _gap, effect, closed = _row_with(_gap_rows(), "GitHub holds a merge back for `lab` and for no other lab job")
-    for phrase in ("`lab-2` to `lab-7`", "crash point", "agent", "API scan", "since it left `lab`, the milestone M3 exit test", "read by hand before each landing", "until the repository's rule names them too"):
-        assert phrase in effect, phrase
-    assert closed.startswith("The maintainer adding")
 
 
 def test_limitations_says_which_reports_still_print_that_callbacks_come_later() -> None:

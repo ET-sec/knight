@@ -4084,13 +4084,12 @@ LAB_STEPS = [
 ]
 
 # The lab jobs that are required checks, as the sets of names the rule accepts; any other set of lab jobs is refused.
-# A new lab job widens this to two sets in a pull request of its own that merges before the ci.yml change that adds it,
-# since the workflow guard judges with main's copy, and the pull request that adds the job narrows it back to one
-# (docs/maintenance.md, The workflow guard). lab-4 joined, and lab-5, lab-6 and lab-7 later, each after this check was widened to
-# accept it. It accepts lab-8 now beside the seven, and lab-9 beside the eight, for the pull request that adds those jobs.
+# A new lab job widens this by a set in a pull request of its own that merges before the ci.yml change that adds it,
+# since the workflow guard judges with main's copy, and the pull request that adds the job drops the set without it
+# (docs/maintenance.md, The workflow guard). lab-4 joined, and lab-5 to lab-8 later, each after this check was widened to
+# accept it. It accepts lab-9 now beside the eight, for the pull request that adds that job.
 # Each set holds every name of the one before it and one more, so naming another set drops no job (a test holds that).
-LAB_JOB_NAME_SETS = (frozenset({'lab', 'lab-2', 'lab-3', 'lab-4', 'lab-5', 'lab-6', 'lab-7'}),
-                     frozenset({'lab', 'lab-2', 'lab-3', 'lab-4', 'lab-5', 'lab-6', 'lab-7', 'lab-8'}),
+LAB_JOB_NAME_SETS = (frozenset({'lab', 'lab-2', 'lab-3', 'lab-4', 'lab-5', 'lab-6', 'lab-7', 'lab-8'}),
                      frozenset({'lab', 'lab-2', 'lab-3', 'lab-4', 'lab-5', 'lab-6', 'lab-7', 'lab-8', 'lab-9'}))
 LAB_RUNS_ON = 'ubuntu-24.04'
 LAB_TIMEOUT = 45
