@@ -188,17 +188,19 @@ def unanswered_crash(entries: list[dict[str, Any]], public_key: Path | None, *, 
     return named
 
 
-def unkept_continue(entries: list[dict[str, Any]], crash: dict[str, Any]) -> int | None:
+def unkept_continue(entries: list[dict[str, Any]], crash: dict[str, Any]) -> tuple[int, str] | None:
     """The seq of the newest `sched` continue after the crash named `{"seq", "hash"}` in `crash` that says presence
-    `signed`, names that crash in `crash_seq` and holds no `statement`, as knightd wrote a signed continue before the
-    chain kept its statement; None when there is none. Such an entry answers nothing (`_answers`), and the
-    refusal that asks for a signed continue names it, so the operator reads why that crash still waits."""
-    seqs = [e["seq"] for e in entries
+    `signed`, names that crash in `crash_seq` and holds no `statement`, or no `passkey` though a passkey signed it, as
+    knightd wrote a signed continue before the chain kept each, and what it does not hold, in words; None when there is none.
+    Such an entry answers nothing (`_answers`), and the refusal that asks for a signed continue names it, so the
+    operator reads why that crash still waits."""
+    found = [(e["seq"], "statement" if "statement" not in e["data"] else "passkey's answer") for e in entries
             if e.get("kind") == commitsvc.SCHED and isinstance(e.get("data"), dict) and type(e.get("seq")) is int
             and e["seq"] > crash["seq"] and e["data"].get("op") == "continue"
             and e["data"].get("presence") == tokens.SIGNED and type(e["data"].get("crash_seq")) is int
-            and e["data"]["crash_seq"] == crash["seq"] and "statement" not in e["data"]]
-    return max(seqs) if seqs else None
+            and e["data"]["crash_seq"] == crash["seq"]
+            and ("statement" not in e["data"] or (e["data"].get("signer") == passkey.WEBAUTHN and "passkey" not in e["data"]))]
+    return max(found) if found else None
 
 
 def operator_scope(request: dict[str, Any], engagement: str) -> tuple[dict[str, Any], Path]:
@@ -791,11 +793,11 @@ class Control(intake.Intake):
             if isinstance(signer.get("name"), str):
                 data["signer_name"] = signer["name"]
         elif crash is not None:
-            # A signed continue of this crash written before the chain kept its statement answers nothing; the refusal
+            # A signed continue of this crash written before the chain kept its statement or its passkey's answer answers nothing; the refusal
             # says so in fixed words.
             unkept = unkept_continue(chain, crash)
-            older = ("" if unkept is None else f"; the signed continue at audit chain entry {unkept} was written before "
-                     "Knight kept a signed continue's statement in the chain, so it answers nothing, and a new signed "
+            older = ("" if unkept is None else f"; the signed continue at audit chain entry {unkept[0]} was written before "
+                     f"Knight kept a signed continue's {unkept[1]} in the chain, so it answers nothing, and a new signed "
                      "continue is needed")
             asked = refusal("passkey_required", f"the restart of {engagement} settled calls the last knightd had taken "
                             f"(sched crash entry {crash['seq']}), so continue needs a statement naming that entry and "

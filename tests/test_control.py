@@ -902,6 +902,19 @@ def test_the_crash_reader_counts_a_continue_only_when_its_statement_verifies_wit
     assert control.unanswered_crash([*before, right, later], public) == {"seq": later["seq"], "hash": later["hash"]}
 
 
+def test_the_refusal_names_what_an_older_signed_continue_does_not_hold():
+    # One a passkey signed kept its statement and not the passkey's answer, and was refused with no word of why.
+    crash, signed = {"seq": 4, "hash": "ab" * 32}, {"op": "continue", "presence": "signed", "crash_seq": 4}
+
+    def found(*data):
+        return control.unkept_continue([{"kind": "sched", "seq": 5 + n, "data": {**signed, **d}} for n, d in enumerate(data)], crash)
+
+    assert found({"signer": "webauthn", "statement": "s"}) == (5, "passkey's answer")
+    assert found({"signer": "pair"}, {"signer": "webauthn"}) == (6, "statement")
+    assert found({"signer": "webauthn", "statement": "s", "passkey": {}}, {"signer": "pair", "statement": "s"}) is None
+    assert found({"signer": "webauthn", "statement": "s", "crash_seq": 3}) is None
+
+
 def test_a_continue_entry_that_holds_no_statement_answers_no_crash(monkeypatch, tmp_path):
     nothing_runs(monkeypatch)
     signed = kf.signed_scope(tmp_path)
