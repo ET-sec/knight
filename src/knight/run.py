@@ -443,6 +443,8 @@ CONFIRM_NO_SEAL = ("the slot of this confirm call's label holds no value, or the
                    "signature could name; the second tier call for the label comes first")
 CONFIRM_OTHER_SEAL = ("the value the label's slot holds is not the one this confirm call names on its command line, so nothing is sent; the "
                       "value now held needs a signature of its own")
+CONFIRM_BY_BATCH = ("a confirm call of a plan runs on the batch signed over that plan alone: an approval of one call names no plan, so it would "
+                    "fit the confirm of every plan of its run; sign the plan with knight approve --plan")
 CONFIRM_ONCE = ("the audit chain already holds a confirming call's start for this label, whatever became of it, so the "
                 "label is not confirmed again; a second try could lock the client's account")
 CONFIRM_NOT_PLANS = ("a planned confirm call presents only a value a call of its own plan sealed, and no call of this plan "
@@ -5597,7 +5599,25 @@ def dry_of_plan(call: dict[str, Any]) -> dict[str, bool]:
     return {"of_plan": True} if call.get("tool") == profile.CONFIRM_TOOL else {}
 
 
-def confirm_seal(prof: profile.Profile, values: dict[str, Any], call: dict[str, Any], planned: bool, dry_run: bool) -> dict[str, str]:
+def confirm_lines(call: dict[str, Any], argv: list[str], verified_scope: dict[str, Any]) -> list[str]:
+    """What the person who signs a confirm call is shown beside its command line, which names its value by a hash alone: which
+    find it sends, by the call that made it and the time the audit chain gives, or the one its own plan makes, and the system
+    it goes to, with the word that it goes out readable over http. None for every other tool's call."""
+    if call.get("tool") != profile.CONFIRM_TOOL:
+        return []
+    bound, label = argv[argv.index("--seal") + 1], (call.get("inputs") or {}).get(profile.OBTAIN_INPUT)
+    _secret, system = scope.obtain_entry(verified_scope.get("obtain"), label)
+    if bound == profile.SEAL_OF_PLAN:
+        find = "the value a call of its own plan finds"
+    else:
+        [entry] = [e for e in audit.entries(call["engagement"]) if e["hash"] == bound]
+        find = f"the value call {entry['data'].get('call_id')} found at {entry['time']}, sealed at entry {entry['seq']} of the audit chain"
+    over = "over https" if (system or {}).get("scheme") == "https" else "over http, readable on the way"
+    return [f"it sends {find}, for the label {json.dumps(label)}, once, to {json.dumps(call.get('target'))} {over}"]
+
+
+def confirm_seal(prof: profile.Profile, values: dict[str, Any], call: dict[str, Any], planned: bool, dry_run: bool,
+                 single: bool = False) -> dict[str, str]:
     """{confirm.seal} (profile.CONFIRM_SEAL_SLOT) for a confirm call, which says on its command line, and so in its
     args_sha256 and its approval, which sealed value it sends; {} for a profile of any other tool.
 
@@ -5607,13 +5627,19 @@ def confirm_seal(prof: profile.Profile, values: dict[str, Any], call: dict[str, 
     refuses it in the words of what is missing. For a `planned` call, the word of-plan: a plan is signed before its value
     is found, and the call is held to its own plan's seal (sealed_by_plan). A real run is planned by its plan reference
     alone, and a dry run also by its caller's word (dry_of_plan), which sends nothing: a batch signed over of-plan covers
-    only a call that carries that plan's reference, since any other call's command line names an entry."""
+    only a call that carries that plan's reference, since any other call's command line names an entry. A planned call on a
+    `single` approval is refused (CONFIRM_BY_BATCH): such an approval holds no plan, and of-plan is every plan's word. A
+    chain whose lock another writer held raises audit.LockTimeout, Knight's own passing fault."""
     if prof.data.get("tool") != profile.CONFIRM_TOOL:
         return {}
     if planned:
+        if single:
+            raise profile.ProfileError(CONFIRM_BY_BATCH)
         return {profile.CONFIRM_SEAL_SLOT: profile.SEAL_OF_PLAN}
     try:
         held = live_seal(audit.entries(call["engagement"]), toolkey.obtain_slot(call["engagement"], prof.obtain_label(values)))
+    except audit.LockTimeout:
+        raise
     except (audit.AuditError, toolkey.ToolKeyError):
         held = None  # key_ready reads the chain once more and says why, in its own words and class
     if held is None and dry_run:
@@ -8887,7 +8913,7 @@ def _execute(
         # An ai lane profile's objective, brief and obtain form, from the signed scope entries its objective_ref, brief_ref
         # and obtain_ref inputs name (entry_slots), and a planting profile's canary, the scope's one entry for the endpoint the harness set on the call.
         # The canary field holds that entry's id and is set here alone; a profile that plants nothing carries none.
-        slots |= entry_slots(prof, values, call, egress_port, signed_scope) | script_slots(prof, values, call.get("target"), rate) | confirm_seal(prof, values, call, ref is not None or (dry_run and of_plan), dry_run)
+        slots |= entry_slots(prof, values, call, egress_port, signed_scope) | script_slots(prof, values, call.get("target"), rate) | confirm_seal(prof, values, call, ref is not None or (dry_run and of_plan), dry_run, approval_doc is not None)
         # So is the id of the one document a canary-plant call writes or deletes (document_slots).
         planted = canary_slots(prof.template(inputs, family=family), call.get("ai_endpoint"), signed_scope)
         if planted is not None:
@@ -8913,8 +8939,8 @@ def _execute(
         # A slot left unfilled would reach the container as its own braces, so such a call stops here.
         if (unfilled := unfilled_slot_reason(template, ai, mcp, api)) is not None:
             raise profile.ProfileError(unfilled)
-    except (profile.ProfileError, findings.FindingError) as exc:
-        return recorded(Result("refused", call, reasons=[str(exc)], failure_class=failure.POLICY))
+    except (profile.ProfileError, findings.FindingError, audit.LockTimeout) as exc:
+        return recorded(Result("refused", call, reasons=[str(exc)], failure_class=exc.failure_class if isinstance(exc, audit.LockTimeout) else failure.POLICY))
     # No anchor, no knight run: the call's class is known now, and nothing has been looked up, claimed or spent. A dry
     # run asks too, so a plan batch is never signed for calls this host would refuse. The refusal is raised, not
     # recorded, as a call the harness cannot take at all; dispatch.execute_many asks before any call of a run, and

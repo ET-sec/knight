@@ -760,6 +760,15 @@ def _said_of(call: dict[str, Any]) -> list[str]:
     return [words for words in (profile.seed_words(call), scope.unpaced_words(call)) if words]
 
 
+def _refuse_unsignable(call: dict[str, Any]) -> None:
+    """Refuse, as approval.ApprovalError, a call no approval of its own can be signed for: one that reads a file the
+    approval would not name (_refuse_unnamed_file), and a confirm of a plan, since one approval holds no plan
+    (run.CONFIRM_BY_BATCH)."""
+    _refuse_unnamed_file(call)
+    if call.get("tool") == profile.CONFIRM_TOOL and call.get("plan_sha256") is not None:
+        raise approval.ApprovalError(run.CONFIRM_BY_BATCH)
+
+
 def _approve(args: argparse.Namespace) -> int:
     if bool(args.call) == bool(args.plan):
         raise approval.ApprovalError("give --call for one call or --plan for a batch over a recorded plan")
@@ -842,7 +851,7 @@ def _approve(args: argparse.Namespace) -> int:
     # A cloud-audit call is signed as knight run will run it: the host and the account its subject's row names, which the
     # approval binds (run.cloud_target), so the documented call with no target is signed too.
     call = run.cloud_target(approval.load_json(Path(args.call), "call"), doc)
-    _refuse_unnamed_file(call)
+    _refuse_unsignable(call)
     # A subject the scope does not list once can only be refused, so no touch is spent on it.
     if call.get("lane") == "cloud-audit" and call.get("target") == run.CLOUD_UNLISTED:
         raise approval.ApprovalError("the call's cloud subject is not one the scope lists once in cloud_subjects, so it can only be refused; nothing was signed")
@@ -866,7 +875,7 @@ def _approve(args: argparse.Namespace) -> int:
         print(f"{t(call['tool'])}/{t(call['profile'])} on {t(call['target'])}: this call {t(words)}")
     # The whole command line, before anything is signed, with the accounts and the seeds: the approval binds each by hash or by
     # id, and a hash tells a person nothing.
-    family, members = run.call_family(dry.call)[0], [*approval.member_lines(call), *run.sensor_lines(call, doc)]
+    family, members = run.call_family(dry.call)[0], [*approval.member_lines(call), *run.sensor_lines(call, doc), *run.confirm_lines(call, dry.argv, doc)]
     print(f"{t(call['tool'])} on {t(call['target'])}{t(_accounts_shown(call))}:")
     for line in approval.command(dry.argv, family, members):
         print(f"  {t(line)}")

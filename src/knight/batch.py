@@ -188,7 +188,7 @@ def sign(
         family = run.call_family(dry.call)[0]
         try:
             approval.held_to(dry.argv, item["args_sha256"], family, run.capture_sensor(call, verified_scope))
-            lines[c["rank"]] = approval.command(dry.argv, family, [*approval.member_lines(call), *run.sensor_lines(call, verified_scope)])
+            lines[c["rank"]] = approval.command(dry.argv, family, [*approval.member_lines(call), *run.sensor_lines(call, verified_scope), *run.confirm_lines(call, dry.argv, verified_scope)])
         except (approval.ApprovalError, daemons.DaemonError) as exc:
             raise BatchError(f"rank {c['rank']}: {exc}") from exc
         if on_item is not None:

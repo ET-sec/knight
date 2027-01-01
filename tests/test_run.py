@@ -27007,6 +27007,48 @@ def test_of_plan_is_said_for_a_call_of_a_plan_alone_and_no_input_of_a_call_says_
     assert _started(world.fake) == [] and world.opened == [] and _confirm_starts() == []
 
 
+def test_a_planned_confirm_on_an_approval_of_its_own_is_refused_whichever_plan_it_names(confirm_world, verified, monkeypatch):
+    # Failed before: an approval of one call holds no plan, and of-plan is the word of each, so one signed for a plan's confirm
+    # fitted the confirm of any other plan of the same run, and that plan's find went out under it.
+    world = confirm_world
+    _key_id, _value, _ref = _plan_after("own", world)
+    dry = run.execute(dict(world.call(), plan_sha256="c" * 64, rank=3), world.signed, world.public, dry_run=True)
+    signed = approval.sign(dry.call, "operator-1", verified[1])
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked about a confirm call the run loop refuses"))
+    got = run.execute(dict(world.call(), plan_sha256=P_SHA, rank=2), world.signed, world.public, approval_doc=signed)
+    assert got.status == "refused" and got.reasons == [run.CONFIRM_BY_BATCH] and got.failure_class == failure.POLICY, got.reasons
+    assert _started(world.fake) == [] and world.opened == [] and _confirm_starts() == []
+
+
+def test_a_chain_lock_held_while_the_seal_is_read_is_knights_own_passing_fault(confirm_world, monkeypatch):
+    # Failed before: the lock read as an empty slot, and the call was refused as one whose value another find had replaced.
+    world, real = confirm_world, run.confirm_seal
+
+    def locked(*args, **kwargs):
+        with monkeypatch.context() as held:
+            held.setattr(audit, "entries", lambda engagement: (_ for _ in ()).throw(audit.LockTimeout("the stand-in lock stayed held")))
+            return real(*args, **kwargs)
+
+    monkeypatch.setattr(run, "confirm_seal", locked)
+    got = run.execute(world.call(), world.signed, world.public)
+    assert (got.status, got.reasons, got.failure_class) == ("refused", ["the stand-in lock stayed held"], failure.INFRA_TRANSIENT)
+    assert records.open_tool_key("lab-001", OBTAIN_SLOT)[0] == world.key_id and world.opened == []
+
+
+def test_the_signer_of_a_confirm_is_shown_which_find_goes_where_and_when_it_goes_out_readable(confirm_world):
+    world = confirm_world
+    (sealed_at,) = [e for e in audit.entries("lab-001") if e["kind"] == toolkey.TOOL_KEY_ENTRY]
+    find = f"the value call {sealed_at['data']['call_id']} found at {sealed_at['time']}, sealed at entry {sealed_at['seq']} of the audit chain"
+    for scheme, over in (("http", "over http, readable on the way"), ("https", "over https")):
+        signed = dict(world.signed, obtain=dict(world.signed["obtain"], systems=[dict(OBTAIN_SYSTEM, scheme=scheme)]))
+        dry = run.execute(world.call(), signed, world.public, dry_run=True)
+        assert run.confirm_lines(world.call(), dry.argv, signed) == [f'it sends {find}, for the label "billing-api-key", once, to "juice-shop.lab.test" {over}']
+    dry = run.execute(world.call(), world.signed, world.public, dry_run=True, of_plan=True)
+    [line] = run.confirm_lines(world.call(), dry.argv, world.signed)
+    assert line.startswith("it sends the value a call of its own plan finds, for the label ")
+    assert run.confirm_lines(SCAN, ["nmap"], world.signed) == []
+
+
 def test_held_to_seal_refuses_each_fault_alone():
     chain = [{**_sealed(), "hash": "a" * 64}]
     # The controls: the entry's own hash, and of-plan for a planned call, whose seal sealed_by_plan holds.

@@ -823,6 +823,15 @@ def test_every_kind_of_typed_list_a_runnable_profile_takes_is_one_of_those():
     assert takes & {*profile.STEPS_TYPES, "paths"} == set(KINDS) == {*profile.STEPS_TYPES, "paths"}
 
 
+def test_approve_call_signs_no_confirm_of_a_plan(lab, keys, tmp_path, capsys):
+    # Failed before: it was signed, and the approval, which holds no plan, fitted the confirm of every plan of its run.
+    call, out = tmp_path / "confirm.json", tmp_path / "signed.json"
+    call.write_text(json.dumps({"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": "confirm", "profile": "bearer", "target": "juice-shop.lab.test",
+                                "inputs": {"port": 8080, "obtain": "billing-api-key"}, "plan_sha256": "a" * 64, "rank": 3}))
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 2
+    assert run.CONFIRM_BY_BATCH in capsys.readouterr().err and not out.exists()
+
+
 def test_approve_call_refuses_a_call_that_does_not_run(lab, keys, tmp_path, capsys):
     # knight run refuses metasploit, a tool on the catalog's grandfather list, so there is no call to bind.
     call, out = tmp_path / "call.json", tmp_path / "approval.json"
