@@ -8461,7 +8461,7 @@ def test_limitations_says_what_https_leaves_open() -> None:
     for phrase in ("`--ulimit core=0`", "`core_pattern`", "apport", "`PR_SET_DUMPABLE`", "Not tested",
                    "`mcp-call.call_token`", "`mcp-fuzz.audience`"):
         assert phrase in crash, phrase
-    for folder, sets in (("broker", True), ("egress", True), ("signin", True), ("mcp-call", False), ("mcpfuzz", False)):
+    for folder, sets in (("broker", True), ("egress", True), ("signin", True), ("confirm", True), ("mcp-call", False), ("mcpfuzz", False)):
         code = "".join(p.read_text(encoding="utf-8") for p in sorted(layout.folder(folder, ROOT).glob("*.py")))
         assert code and ("prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)" in code) is sets, folder
     # The tool pages say the facts are on every record and agree across one run's records.

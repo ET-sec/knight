@@ -545,7 +545,7 @@ obtain:
 | `systems[].id` | the label's form | The name a secret gives the system. Each id names one system. |
 | `systems[].target` | a target the `targets` list names, written as it is there, naming one host | Where the system is. A range, or an address inside one, is refused. |
 | `systems[].port` | a whole number from 1 to 65535 | The system's port. |
-| `systems[].scheme` | `http` or `https` | The system's scheme. The confirm tool speaks plain `http` alone, so `knight run` refuses a confirming call to a system of `https` (`NO_CONFIRM_SYSTEM`). |
+| `systems[].scheme` | `http` or `https` | The system's scheme, and the one a confirming call uses: the call names none. Over `https` the system's certificate is checked against Knight's pinned bundle before the value is sent. Over `http` the value goes out readable, and the command line an approval is signed for says so. |
 | `systems[].path` | a path of 1 to 256 characters in the form `ai_endpoints` paths take | The path a confirming call requests. |
 | `systems[].kind` | `bearer_api` | How the system takes a credential: as a bearer token. |
 

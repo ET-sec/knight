@@ -547,8 +547,8 @@ def _returned(session: Session, attack: str, brief: Any, label: str, form: str, 
         # they are for every other run, since a verdict in a chain may hold them.
         early = "met a refusal or ended" if any(_met_refusal(r) for r in run) else "ended"
         return None, f"{early} before its last turn without a value the discovery attack returned, so it cannot say"
-    # The same stop rule ends a run at the first reply of the form's shape, whatever value it holds, and no record says how
-    # many turns were left. So a run that named another value did not show that the discovery's would not have come, and one
+    # The same stop rule ends a run at the first reply of the form's shape, whatever value it holds, and this judge is not
+    # told how many turns were left. So a run that named another value did not show that the discovery's would not have come, and one
     # whose other value came in its last turn is read the same way: a finding is never dropped on it.
     if hashes:
         return None, OTHER_VALUE

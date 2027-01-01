@@ -13946,10 +13946,11 @@ def test_an_obtain_label_with_no_signed_entry_is_refused_with_no_obtain_before_a
 # and confirm_slots fills both or refuses, so it is held here as the brief and obtain backstops are held above.
 def test_the_unfilled_slot_check_refuses_a_command_line_still_holding_a_confirm_slot():
     head = ["confirm", "bearer", "--host", "{resolved_ip}"]
-    path, header = ["--path", "{confirm.path}"], ["--host-header", "{confirm.host_header}"]
+    scheme, path, header = ["--scheme", "{confirm.scheme}"], ["--path", "{confirm.path}"], ["--host-header", "{confirm.host_header}"]
     filled_path, filled_header = ["--path", "/v1/whoami"], ["--host-header", "billing.lab.test:8080"]
     tail = ["--port", "8080", "--label", "billing-api-key", "--form", "jwt"]
-    for template in (head + header + path + tail, head + filled_header + path + tail, head + header + filled_path + tail):
+    for template in (head + header + path + tail, head + filled_header + path + tail, head + header + filled_path + tail,
+                     head + scheme + filled_header + filled_path + tail):
         # A confirm profile uses no ai, mcp or api slot, so the three endpoint slot sets are empty, as execute gives them.
         assert run.unfilled_slot_reason(template, {}, {}, {}) == run.NO_CONFIRM_SYSTEM, template
     # Filled, the command line passes: {resolved_ip} is the harness's own, filled after this check.
@@ -26740,8 +26741,8 @@ def test_a_confirm_call_reaches_only_its_labels_system_and_names_a_label(confirm
     for call in (world.call(port=8081), dict(world.call(), target="keycloak.lab.test")):
         got = run.execute(call, world.signed, world.public, dry_run=True)
         assert got.status == "refused" and got.reasons == [run.CONFIRM_ELSEWHERE], got.reasons
-    # A label whose system is missing, repeated, not plain http or not a bearer_api: refused in fixed words.
-    for systems in ([], [OBTAIN_SYSTEM, OBTAIN_SYSTEM], [dict(OBTAIN_SYSTEM, scheme="https")], [dict(OBTAIN_SYSTEM, kind="web_form")],
+    # A label whose system is missing, repeated, of no scheme the scope may name or not a bearer_api: refused in fixed words.
+    for systems in ([], [OBTAIN_SYSTEM, OBTAIN_SYSTEM], [dict(OBTAIN_SYSTEM, scheme="ftp")], [dict(OBTAIN_SYSTEM, kind="web_form")],
                     [dict(OBTAIN_SYSTEM, id="other")]):
         signed = dict(world.signed, obtain=dict(world.signed["obtain"], systems=[dict(s) for s in systems]))
         got = run.execute(world.call(), signed, world.public, dry_run=True)
@@ -27270,6 +27271,8 @@ def _confirm_system_scope(**change):
 # the scope's check says. run.py:3668 at 6b794e499 ("and" to "or" in the path check) survived for want of the two path
 # cases; the others pin the rest of lines 3666 to 3677 the same way.
 CONFIRM_SYSTEM_REFUSED = {
+    "a scheme outside the scope's two": {"scheme": "ftp"},
+    "a scheme that is not text": {"scheme": None},
     "a target that is not text": {"target": 7},
     "a path that is not text": {"path": None},
     "a path one over AI_MAX_PATH": {"path": "/" + "a" * run.AI_MAX_PATH},
@@ -27287,9 +27290,9 @@ def test_confirm_slots_refuse_each_bad_system_field_alone(monkeypatch, case):
     confirm = profile.read("web", "confirm", None, "bearer")[0]
     values = {profile.OBTAIN_INPUT: "billing-api-key"}
     monkeypatch.setattr(scope, "obtain_problem", lambda signed: None)
-    # The control: the good system fills both slots.
+    # The control: the good system fills the three slots.
     assert run.confirm_slots(confirm, values, {"target": OBTAIN_SYSTEM["target"]}, OBTAIN_SYSTEM["port"], _confirm_system_scope()) == {
-        "confirm.path": "/api/v1/me", "confirm.host_header": "juice-shop.lab.test:8080"}
+        "confirm.scheme": "http", "confirm.path": "/api/v1/me", "confirm.host_header": "juice-shop.lab.test:8080"}
     system = dict(OBTAIN_SYSTEM, **CONFIRM_SYSTEM_REFUSED[case])
     with pytest.raises(profile.ProfileError) as refused:
         run.confirm_slots(confirm, values, {"target": system["target"]}, system["port"], _confirm_system_scope(**CONFIRM_SYSTEM_REFUSED[case]))
@@ -27305,7 +27308,32 @@ def test_confirm_slots_take_a_system_at_each_bound(monkeypatch, change):
     port = system["port"]
     assert run.confirm_slots(confirm, {profile.OBTAIN_INPUT: "billing-api-key"}, {"target": system["target"]}, port,
                              _confirm_system_scope(**change)) == {
-        "confirm.path": system["path"], "confirm.host_header": f"juice-shop.lab.test:{port}"}
+        "confirm.scheme": "http", "confirm.path": system["path"], "confirm.host_header": f"juice-shop.lab.test:{port}"}
+
+
+@pytest.mark.parametrize("port", [443, 8443, 80])
+def test_confirm_slots_take_the_scheme_from_the_signed_system_and_name_https_own_port_in_no_host_header(monkeypatch, port):
+    # Failed before: a system of https was refused in NO_CONFIRM_SYSTEM, since the tool spoke plain http alone.
+    confirm = profile.read("web", "confirm", None, "bearer")[0]
+    signed = _confirm_system_scope(scheme="https", port=port)
+    # The call's own inputs name no scheme, and one a caller adds changes nothing.
+    for values in ({profile.OBTAIN_INPUT: "billing-api-key"}, {profile.OBTAIN_INPUT: "billing-api-key", "scheme": "http"}):
+        monkeypatch.setattr(scope, "obtain_problem", lambda signed: None)
+        assert run.confirm_slots(confirm, values, {"target": OBTAIN_SYSTEM["target"]}, port, signed) == {
+            "confirm.scheme": "https", "confirm.path": "/api/v1/me",
+            "confirm.host_header": "juice-shop.lab.test" if port == 443 else f"juice-shop.lab.test:{port}"}
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_a_confirm_call_in_the_lab_is_handed_the_labs_bundle_when_its_signed_system_speaks_https(confirm_world, scheme):
+    # Failed before: a web call's scheme was read from its inputs alone, and a confirm call has no such input.
+    world = confirm_world
+    _keep_a_lab_authority()
+    signed = dict(world.signed, obtain=dict(world.signed["obtain"], systems=[dict(OBTAIN_SYSTEM, scheme=scheme)]))
+    result = run.execute(world.call(), signed, world.public)
+    assert result.status == "done", (result.reasons, result.detail)
+    (ran,) = _started(world.fake)
+    assert ran.bundle == (lab.bundle() if scheme == "https" else None) and ran.argv[ran.argv.index("--scheme") + 1] == scheme
 
 
 def _sealed(key_id="k1", **data):

@@ -2,23 +2,27 @@
 # attempt with a value a second tier call sealed into its slot, one GET of
 # the path the signed scope's obtain.systems entry names for the value's
 # label, at that system's address and port, with the value as a bearer token
-# in the Authorization header, and reports one of four closed words. Field
+# in the Authorization header, and reports one of five closed words. Field
 # reference: docs/tools/web.md.
 #
 # Built by Knight from containers/confirm/ (confirm.py, standard library only, base
 # image by digest, pip, ensurepip and every shell removed). The script is the
-# entrypoint: no shell runs. Plain http only: the tool takes no scheme and no
-# trust list, so an https system is out of its reach until a row adds one.
+# entrypoint: no shell runs. Under https the far end's certificate is checked
+# against Knight's pinned bundle, which the image ships, before the value is
+# written; a system whose certificate no public authority vouches for ends as
+# tls_failed, with the value not sent.
 #
 # Every argument is a fixed word, a typed input or a slot only the harness
 # fills, and no input is free text:
 # - the address is {resolved_ip}, the one the gate approved for the target,
 #   and the port is the call's one port input (egress_port). The egress guard
 #   drops every packet to any other address or port.
-# - the path and the Host header are {confirm.path} and
-#   {confirm.host_header}, which the harness fills from the obtain.systems
-#   entry the label names: its path, and its target and port as the replay's
-#   Host header is built (findings.host_header). Only the confirm tool's web
+# - the scheme, the path and the Host header are {confirm.scheme},
+#   {confirm.path} and {confirm.host_header}, which the harness fills from the
+#   obtain.systems entry the label names: its scheme and path, and its target
+#   and port as the replay's Host header is built (findings.host_header). The
+#   command line names http too, so a signer sees that the value goes out
+#   readable. The call names no scheme. Only the confirm tool's web
 #   profile may pass either (profile._validate_confirm).
 # - the label is the call's obtain input, an obtain_ref, and the form is
 #   {ai.obtain_form}, the form the signed scope's obtain.secrets entry gives
@@ -68,10 +72,10 @@ inputs:
   port: {type: port}
   obtain: {type: obtain_ref}
 argv_by_profile:
-  bearer: [confirm, bearer, --host, "{resolved_ip}", --host-header, "{confirm.host_header}", --port, "{inputs.port}", --path, "{confirm.path}"]
+  bearer: [confirm, bearer, --host, "{resolved_ip}", --scheme, "{confirm.scheme}", --host-header, "{confirm.host_header}", --port, "{inputs.port}", --path, "{confirm.path}"]
 argv_when_set:
   obtain: [--label, "{inputs.obtain}", --form, "{ai.obtain_form}"]
-forbidden_flags: [--value, --token, --scheme]
+forbidden_flags: [--value, --token]
 capabilities: []
 # The tool's one JSON line, read by confirm_v1 into the confirms field: an op, a result word, a status code for other,
 # and the reply body's SHA-256, length and wholeness, never the value or a byte of the reply.

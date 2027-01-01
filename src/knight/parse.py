@@ -5635,7 +5635,7 @@ def canary_plant_check(records: list[dict[str, Any]], op: Any, document: Any) ->
 
 
 # --- Knight's own confirm tool (containers/confirm/confirm.py) and its parser --------------------------------------------------
-# After its one request the tool prints one JSON line: its name and op, one of four result words it chose from the
+# After its one request the tool prints one JSON line: its name and op, one of five result words it chose from the
 # reply's status code alone, that code for the result other alone, and for every result but no_answer the SHA-256 of
 # the reply's body, its length in bytes and whether it was read whole, and last the run's random nonce,
 # so the chain's hash of the line is no function of the reply alone. It never prints the value it sent, a header or
@@ -5645,7 +5645,10 @@ def canary_plant_check(records: list[dict[str, Any]], op: Any, document: Any) ->
 CONFIRM = "confirm output"
 CONFIRM_OPS = ("bearer",)
 # accepted for a 2xx, refused for 401 or 403, no_answer for no status line, other for any other status.
-CONFIRM_RESULTS = ("accepted", "refused", "no_answer", "other")
+CONFIRM_RESULTS = ("accepted", "refused", "no_answer", "other", "tls_failed")
+# The words of a run that read no reply, so the line holds no body key: the far end gave none, or the handshake did not hold
+# and the value was never sent.
+CONFIRM_UNANSWERED = ("no_answer", "tls_failed")
 CONFIRM_REFUSED = (401, 403)
 CONFIRM_KEYS_IN = ("tool", "op", "result", "http_status", "body_sha256", "body_bytes", "body_whole", "nonce")
 # The record's keys, in the registry's order: the op is the record's kind and the result word its state.
@@ -5656,13 +5659,13 @@ CONFIRM_BODY_MAX = 1024 * 1024
 
 def confirm_v1(data: bytes) -> list[dict[str, Any]]:
     """One record for the one object confirm prints: its op as `record`, its result word as `state`, the status code
-    (other's alone), the body's SHA-256, length in bytes and wholeness (None for no_answer alone), and the run's nonce.
+    (other's alone), the body's SHA-256, length in bytes and wholeness (None for CONFIRM_UNANSWERED's words alone), and the run's nonce.
 
     The output must be exactly one object and one final line feed, holding exactly the tool's keys in its order, each
     of its type and set: a tool name other than confirm, an op or a result word outside its set, a status code given
     for any word but other or missing for other, a code out of 100 to 599 or written as a float, a code other's word
     cannot have (a 2xx, 401 or 403), a body hash or a nonce that is not 64 lowercase hexadecimal characters, a length past
-    CONFIRM_BODY_MAX, body keys given for no_answer or missing for any other word, or a key repeated or added refuses
+    CONFIRM_BODY_MAX, body keys given for a word of CONFIRM_UNANSWERED or missing for any other word, or a key repeated or added refuses
     the whole output. A refusal names a key, never a value.
     """
     if len(data) > MAX_INPUT:
@@ -5685,7 +5688,7 @@ def confirm_v1(data: bytes) -> list[dict[str, Any]]:
         raise ParseError(f"{at} tool is not confirm")
     op = _fuzz_word(line["op"], CONFIRM_OPS, False, f"{at} op")
     word = _fuzz_word(line["result"], CONFIRM_RESULTS, False, f"{at} result")
-    other, answered = word == "other", word != "no_answer"
+    other, answered = word == "other", word not in CONFIRM_UNANSWERED
     # The tool reads a status line of three digits from 1 to 5, and names the code for other alone.
     status = _fuzz_int(line["http_status"], 100, 599, not other, f"{at} http_status")
     if (status is not None) != other:

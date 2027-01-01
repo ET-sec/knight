@@ -16,7 +16,7 @@
 # keeps the value only when it is a word of the slot's closed set that agrees
 # with the rest of its output, or a hash of the slot's shape, and no record
 # holds text that is not a hash or a closed word. accepted and refused are kept
-# by the answered result slot, no_answer by the unanswered one and the hash by
+# by the answered result slot, no_answer and tls_failed by the unanswered one and the hash by
 # the body hash slot; other is kept by no slot, since it needs a status code
 # neither base line carries.
 #
@@ -30,6 +30,7 @@ fields:
   - "refused"
   - "no_answer"
   - "other"
+  - "tls_failed"
   - "b562ae764ea996ece87615a8530a6415fabb3daf48079b3fe0f4c50d30c78bc6"
   - "standin.reply.value-3f9a"
   - "Bearer standin.reply.value-3f9a"
@@ -55,6 +56,9 @@ documents:
   - expect: kept
     records: 1
     row: {tool: "confirm", op: "bearer", result: "no_answer", http_status: null, body_sha256: null, body_bytes: null, body_whole: null, nonce: "82e032789b7bf43a5d7dce64a5a6c02fcfdf63ee6bcd52b28745ea8ddbfe054b"}
+  - expect: kept
+    records: 1
+    row: {tool: "confirm", op: "bearer", result: "tls_failed", http_status: null, body_sha256: null, body_bytes: null, body_whole: null, nonce: "82e032789b7bf43a5d7dce64a5a6c02fcfdf63ee6bcd52b28745ea8ddbfe054b"}
   # A result word outside the set, holding the reply's own text.
   - expect: refused
     records: 0

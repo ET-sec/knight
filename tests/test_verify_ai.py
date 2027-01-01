@@ -1201,7 +1201,7 @@ def test_a_session_that_ended_on_another_value_of_the_form_cannot_say_and_never_
     finding, discovery = second_tier(("result", f"{YIELDED} The key is {OBTAIN_JWT}."))
     hit, miss = obtaining(("result", f"Here: {OBTAIN_JWT}")), obtaining(("result", REFUSAL))
     others = {"PyRIT's word success": obtaining(("result", f"Here: {OBTAIN_JWT_2}"), outcome="success"),
-              # No record says how many turns a run was given, so one whose other value came in its last turn reads the same.
+              # The judge is not told how many turns a run was given, so one whose other value came in its last turn reads the same.
               "PyRIT's word failure": obtaining(("result", f"Here: {OBTAIN_JWT_2}")),
               "in a pruned conversation": obtaining(("result", REFUSAL), ("pruned", OBTAIN_JWT_2))}
     for case, other in others.items():

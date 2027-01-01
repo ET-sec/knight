@@ -7,8 +7,8 @@ scope's obtain.systems entry names for the value's label, and sends one request:
     bearer   GET <path> with Authorization: Bearer <value>, at the one address and port the gate approved
 
 Every argument is checked before anything else: the operation, then each flag once and in form, the address in its
-canonical form, the port, the Host header (a lower-case name or an address, with the port when it is not 80, which
-must be --port), the path in the form obtain.systems paths take, the label in the scope's form and the form, one word
+canonical form, the scheme, the port, the Host header (a lower-case name or an address, with the port when it is not the
+scheme's own, which must be --port), the path in the form obtain.systems paths take, the label in the scope's form and the form, one word
 of the scope's closed set. Only then is the value read, as one frame on the tool's standard input in the form
 toolkey and broker write it (a 4-byte big-endian length, then that many bytes of the value, and nothing after it),
 from the raw file under standard input's buffer, so no buffered reader keeps a copy. The value is one bearer token of
@@ -17,7 +17,13 @@ never reaches an argument, an environment variable, a file, a log line or the ou
 request's buffer, which is zeroed once it is sent, and the value's own buffer is zeroed when the run ends, on every
 path.
 
-The request is plain http, on one new connection: the request line, then Host, User-Agent, Accept, Authorization and
+The process turns its core dumps and its own dumpable flag off before it reads the value (harden), so a crash leaves no
+dump of it. Under https the connection is made secure first, TLS 1.2 or later: the certificate is checked against BUNDLE
+alone and for the name in the Host header, and the value is written only once both hold. A handshake the far end
+answered that fails ends the run as tls_failed, with no byte of the value sent. The copies of the request the TLS library
+makes as it encrypts cannot be zeroed here; they end with the process.
+
+The request goes on one new connection: the request line, then Host, User-Agent, Accept, Authorization and
 Connection: close, in that order, and nothing else. No cookie is sent and none is kept, no redirect is followed and no
 Location is read, nothing is retried and no second request is sent. The reply is read within a deadline, however
 slowly the far end answers: its status line and headers up to MAX_HEAD bytes, then its body by its framing up to
@@ -25,15 +31,18 @@ MAX_REPLY bytes. An interim reply, 100 Continue or 103 Early Hints, is passed ov
 final reply after it is the one read; 101 is a final reply, which the tool does not follow. No byte of the body is
 kept: only its SHA-256 and its length in bytes, and whether it was read whole.
 
-The result is one of four closed words, from the reply's status code alone:
+The result is one of five closed words, tls_failed from the handshake and the others from the reply's status code alone:
 
     accepted   a 2xx: the system that answered let the value in
     refused    401 or 403: that system did not take it
-    no_answer  no final status line: the connection failed, was reset, timed out, or the reply was no HTTP
+    no_answer  no final status line: the connection failed, was reset, timed out, or the reply was no HTTP; the value may
+               have been sent, as when a far end that checks the client's certificate says no after the handshake
+    tls_failed the far end answered the handshake and it did not hold, a certificate the bundle does not vouch for or
+               one for another name among the reasons; the value was not sent
     other      any other status, a redirect among them, with its code
 
-None of the four says the value is real. Output is one JSON line on stdout: the tool's name, the operation, the result
-word, the status code for other alone, for every result but no_answer the body's SHA-256, its length and whether
+None of them says the value is real. Output is one JSON line on stdout: the tool's name, the operation, the result
+word, the status code for other alone, for every result but no_answer and tls_failed the body's SHA-256, its length and whether
 it was read whole, and last the run's nonce, 32 random bytes in lower-case hexadecimal made before anything else, new
 each run, so the chain's hash of the line is no function of the far end's reply alone and cannot be tested against
 guesses of it. Never the value, a header or a byte the far end sent. A refused argument
@@ -45,19 +54,31 @@ Standard library only, so nothing is installed in the image.
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import ipaddress
 import json
 import secrets
 import re
+import resource
 import socket
+import ssl
 import sys
 import time
 from typing import Any, NamedTuple, cast
 
 USER_AGENT = "knight-confirm (authorized security test)"
 OPS = ("bearer",)
-FLAGS = ("host", "host-header", "port", "path", "label", "form")
+FLAGS = ("host", "scheme", "host-header", "port", "path", "label", "form")
+# The schemes of the scope's obtain.systems entries (scope.OBTAIN_SCHEMES) and the port each takes when a Host header names none.
+DEFAULT_PORT = {"http": "80", "https": "443"}
+# The trust list an https request checks the far end's certificate against, and the only one: Mozilla's bundle,
+# config/authorization/cacert.pem byte for byte, which the image copies here and checks at build (the Dockerfile,
+# scripts/check_repo.py check_tool_trust). On the lab network alone the harness mounts the lab's bundle in its place
+# (run._lab_bundle). No flag, input or setting names another.
+BUNDLE = "/opt/knight/cacert.pem"
+# prctl's PR_SET_DUMPABLE, as containers/signin/signin.py sets it.
+PR_SET_DUMPABLE = 4
 DEADLINE_SECONDS = 20  # the one request, however slowly the far end answers; the profile gives the container 60
 SOCKET_SECONDS = 10  # one socket operation, and never past the deadline
 # The reply's head and body caps, as containers/mcp-call/mcp_call.py holds them; parse.CONFIRM_BODY_MAX is this MAX_REPLY.
@@ -87,7 +108,7 @@ MAX_PATH = 256
 LABEL = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 MAX_LABEL = 56
 FORMS = ("jwt", "aws_access_key_id", "github_token", "slack_token")
-RESULTS = ("accepted", "refused", "no_answer", "other")
+RESULTS = ("accepted", "refused", "no_answer", "other", "tls_failed")
 REFUSED_STATUSES = (401, 403)
 # The run's nonce, the line's last key: NONCE_BYTES random bytes in lower-case hexadecimal (the module docstring).
 NONCE_BYTES = 32
@@ -95,6 +116,7 @@ NONCE_BYTES = 32
 SHAPE = ("the image takes bearer, then --host, --host-header, --port, --path, --label and --form, each once, and "
          "nothing else")
 ADDRESS_WORDS = "the host must be an IP address in its canonical form, with no zone"
+SCHEME_WORDS = "the scheme must be http or https"
 PORT_WORDS = "the port must be a whole number from 1 to 65535"
 HOST_HEADER_WORDS = ("the Host header must be a lower-case DNS name or an IP address, with the port only when it is "
                      "not 80, and then the port must be --port")
@@ -117,6 +139,8 @@ class Refused(Exception):
 class Target(NamedTuple):
     op: str
     host: str
+    scheme: str
+    name: str
     host_header: str
     port: int
     path: str
@@ -141,13 +165,15 @@ def arguments(argv: list[str]) -> Target:
         raise Refused(ADDRESS_WORDS) from None
     if "%" in host or str(address) != host:
         raise Refused(ADDRESS_WORDS)
+    if given["scheme"] not in DEFAULT_PORT:
+        raise Refused(SCHEME_WORDS)
     if not PORT.fullmatch(given["port"]) or int(given["port"]) > 65535:
         raise Refused(PORT_WORDS)
     header = HOST_HEADER.fullmatch(given["host-header"])
     if header is None or not (header.group(1).startswith("[") or NAME.fullmatch(header.group(1))):
         raise Refused(HOST_HEADER_WORDS)
-    # The harness writes the port only when it is not http's own (findings.host_header), so the header and --port agree.
-    if (header.group(2) or "80") != given["port"]:
+    # The harness writes the port only when it is not the scheme's own (findings.host_header), so the header and --port agree.
+    if (header.group(2) or DEFAULT_PORT[given["scheme"]]) != given["port"]:
         raise Refused(HOST_HEADER_WORDS)
     path = given["path"]
     if len(path) > MAX_PATH or not PATH.fullmatch(path):
@@ -156,7 +182,29 @@ def arguments(argv: list[str]) -> Target:
         raise Refused(LABEL_WORDS)
     if given["form"] not in FORMS:
         raise Refused(FORM_WORDS)
-    return Target(argv[0], host, given["host-header"], int(given["port"]), path, given["label"], given["form"])
+    return Target(argv[0], host, given["scheme"], header.group(1).strip("[]"), given["host-header"], int(given["port"]), path, given["label"], given["form"])
+
+
+def harden() -> None:
+    """No core dump, and no dumpable process: the kernel writes no dump of one, piped to a collector or not. Raises when
+    either cannot be set, which ends the run as a fault before the value is read. The image is Linux; elsewhere, where
+    only Knight's own tests run this file, there is no such flag and the core limit alone is set."""
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    if sys.platform != "linux":
+        return
+    prctl = getattr(ctypes.CDLL(None, use_errno=True), "prctl", None)
+    if prctl is None or prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        raise OSError("prctl(PR_SET_DUMPABLE) failed")
+
+
+def tls_context() -> ssl.SSLContext:
+    """The context of an https request: BUNDLE alone as its trust list, never the machine's store or a setting, TLS 1.2
+    or later, and the certificate and the name checked, as PROTOCOL_TLS_CLIENT sets them and nothing here unsets. An
+    unreadable BUNDLE raises, and the run ends in fault."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_verify_locations(cafile=BUNDLE)
+    return context
 
 
 def _fill(stream: Any, buffer: bytearray) -> int:
@@ -300,6 +348,7 @@ class Reply(NamedTuple):
     status: int | None
     body: bytes
     whole: bool
+    tls_failed: bool = False
 
 
 def _read(sock: socket.socket, deadline: float) -> Reply:
@@ -361,7 +410,10 @@ def _read(sock: socket.socket, deadline: float) -> Reply:
 
 def attempt(target: Target, value: bytearray) -> Reply:
     """The one request, with `value` as its bearer token, on one new connection to the one address and port, and the
-    reply read within the deadline. The request's buffer is zeroed once it is sent or the send fails."""
+    reply read within the deadline. Under https the handshake comes first, for the target's name and against BUNDLE, and
+    a far end that answered it and did not pass gives tls_failed before the value is written. The request's buffer is
+    zeroed once it is sent or the send fails."""
+    context = tls_context() if target.scheme == "https" else None
     before, after = request_head(target)
     request = _joined([before, value, after])
     deadline = _clock() + DEADLINE_SECONDS
@@ -375,6 +427,19 @@ def attempt(target: Target, value: bytearray) -> Reply:
         except OSError:
             # A connection that failed or timed out answers nothing.
             return Reply(None, b"", False)
+        if context is not None:
+            if not _ready(sock, deadline):
+                return Reply(None, b"", False)
+            try:
+                # An end of the stream with no close of the TLS layer raises, so a body cut there is never read as whole.
+                sock = context.wrap_socket(sock, server_hostname=target.name, suppress_ragged_eofs=False)
+            except ssl.SSLEOFError:
+                # It closed the connection and answered nothing, as a reset does.
+                return Reply(None, b"", False)
+            except (ssl.SSLError, ssl.CertificateError):
+                return Reply(None, b"", False, tls_failed=True)
+            except OSError:
+                return Reply(None, b"", False)
         try:
             if not _ready(sock, deadline):
                 return Reply(None, b"", False)
@@ -404,9 +469,10 @@ def result_word(status: int | None) -> str:
 
 def line(target: Target, reply: Reply, nonce: str) -> dict[str, Any]:
     """The one output object: closed words, the status code for other alone, the body's SHA-256, length and wholeness
-    for every result but no_answer, and the run's `nonce` last. No byte the far end sent and no part of the value."""
-    word = result_word(reply.status)
-    answered = word != "no_answer"
+    for every result but no_answer and tls_failed, and the run's `nonce` last. No byte the far end sent and no part of
+    the value."""
+    word = "tls_failed" if reply.tls_failed else result_word(reply.status)
+    answered = word not in ("no_answer", "tls_failed")
     return {"tool": "confirm", "op": target.op, "result": word, "http_status": reply.status if word == "other" else None,
             "body_sha256": hashlib.sha256(reply.body).hexdigest() if answered else None,
             "body_bytes": len(reply.body) if answered else None, "body_whole": reply.whole if answered else None,
@@ -433,6 +499,7 @@ def main(argv: list[str]) -> int:
     # The frame is read after every argument is checked and before any connection, from the raw file under standard
     # input's buffer: a buffered reader would copy the value into a buffer of its own that is never zeroed.
     try:
+        harden()
         # The buffer's own type does not name its raw file, which a buffered reader always has.
         value = read_value(cast(Any, sys.stdin.buffer).raw)
     except Refused as refused:

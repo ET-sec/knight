@@ -10022,6 +10022,8 @@ CONFIRM_SAYS = {
                "rotated, or real for another system",
     "no_answer": "No status came back, which proves nothing about the value",
     "other": "A status other than 2xx, 401 or 403 came back, which proves nothing about the value",
+    "tls_failed": "The secure connection to that system did not hold, for one because no authority Knight trusts vouches for its certificate, "
+                  "so the value was not sent, which proves nothing about it; the one try this label has is used up",
 }
 FINGERPRINT_SAYS = {
     "matches": "the address it reached, and the closed words recon recorded there, are those recon recorded for the system "
@@ -10043,7 +10045,7 @@ def confirm_done(start, word="accepted", code=None, address=APPROVED, source=Non
     """The call entry and run record of the confirming call started at `start`: its one confirm_results record, as
     parse.confirm_v1 reads the tool's line for `word` and `code` with the target the run loop adds, or `record` in its
     place, at `address`, with the guard's `source` address when one is given. Its entry."""
-    answered = word != "no_answer"
+    answered = word not in parse.CONFIRM_UNANSWERED
     line = (json.dumps({"tool": "confirm", "op": "bearer", "result": word, "http_status": code, "body_sha256": CONFIRM_BODY if answered else None,
                         "body_bytes": 2 if answered else None, "body_whole": True if answered else None,
                         "nonce": CONFIRM_NONCE}) + "\n").encode()
@@ -10075,11 +10077,12 @@ def asked(run_id="o1", label=CONFIRM_LABEL, value=OBTAINED_VALUES[2]):
 
 def confirm_said(word, fingerprint, code=None, label=CONFIRM_LABEL, host=SCAN["target"], address=APPROVED):
     got = f"{word} (HTTP status {code})" if code is not None else word
-    return (f"{label}: the confirming call sent the value sealed for it to {host} at {address}, port {CONFIRM_PORT}, and got {got}. "
+    did = "did not send" if word == "tls_failed" else "sent"
+    return (f"{label}: the confirming call {did} the value sealed for it to {host} at {address}, port {CONFIRM_PORT}, and got {got}. "
             f"{CONFIRM_SAYS[word]}. Fingerprint {fingerprint}: {FINGERPRINT_SAYS[fingerprint]}. The value is not confirmed real. Rotate it.")
 
 
-@pytest.mark.parametrize(("word", "code"), [("accepted", None), ("refused", None), ("no_answer", None), ("other", 302)])
+@pytest.mark.parametrize(("word", "code"), [("accepted", None), ("refused", None), ("no_answer", None), ("other", 302), ("tls_failed", None)])
 def test_a_confirmed_label_names_the_confirms_word_and_what_it_does_not_prove_beside_its_line(verified, home, word, code):
     report = importlib.import_module("knight.report")
     recon = recon_at("n1")

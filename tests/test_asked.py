@@ -124,6 +124,8 @@ def test_the_cache_scanners_own_proxy_counts_are_read_from_a_record_written_befo
     ({"inventory": [{"record": "server", "error": None}]}, True),
     # A confirm nothing answered is done, with a row that says so.
     ({"confirm_results": [{"record": "bearer", "state": "no_answer", "status": None}]}, False),
+    # The far end took part in a handshake that did not hold, which only it can have done.
+    ({"confirm_results": [{"record": "bearer", "state": "tls_failed", "http_status": None}]}, True),
     ({"confirm_results": [{"record": "bearer", "state": "refused", "status": 401}]}, True),
 ])
 def test_only_what_an_answer_put_in_a_record_shows_that_the_target_answered(kept, came):

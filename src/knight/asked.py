@@ -419,7 +419,7 @@ def _gateways(row: dict[str, Any]) -> bool:
 def _came_back(body: dict[str, Any]) -> bool:
     """Whether a run record holds something only the target's answer can have put there. A port nmap calls filtered got
     none, a replay keeps a line for a send that got none, smugglex and the MCP fuzz client keep one for a check that
-    failed, a confirm keeps one that says no_answer, and a gateway answers for a target that is gone. An output Knight has no reader for
+    failed, a confirm keeps one that says no_answer (its tls_failed is an answer: the far end took part in the handshake), and a gateway answers for a target that is gone. An output Knight has no reader for
     keeps its size, which a tool that met silence prints too (unread).
     A web check keeps the status it met as `normal_status`, or as `status`; and an MCP fuzz check that ended as an
     error keeps the status of the reply it could not use, a 403 to everyone among them, which is an answer."""

@@ -198,7 +198,7 @@ KNOWN_SLOTS |= {OBTAIN_FORM_SLOT}
 # Only the harness fills them, never the call, and only for the confirm tool's web profile (_validate_confirm), the
 # one profile outside the ai lane that takes an obtain_ref input.
 CONFIRM_TOOL = "confirm"
-CONFIRM_SLOTS = frozenset({"confirm.path", "confirm.host_header"})
+CONFIRM_SLOTS = frozenset({"confirm.scheme", "confirm.path", "confirm.host_header"})
 KNOWN_SLOTS |= CONFIRM_SLOTS
 # The emulate lane's slots: the Atomic test an atomic_ref input names, and the base64
 # body of the host's ssh-ed25519 public key, from the signed scope's emulation_hosts entry the call's target names, the
@@ -2318,7 +2318,7 @@ def _validate_confirm(data: dict[str, Any], lane: str) -> None:
     when = data["argv_when_set"] if isinstance(data.get("argv_when_set"), dict) else {}
     templates = [*data["argv_by_profile"].values(), data.get("resolve_argv"), *when.values()]
     if not confirm and any(isinstance(argv, list) and "{" + slot + "}" in argv for argv in templates for slot in sorted(CONFIRM_SLOTS)):
-        raise ProfileError("slots {confirm.path} and {confirm.host_header} are filled only for the confirm tool's web profile")
+        raise ProfileError("slots {confirm.scheme}, {confirm.path} and {confirm.host_header} are filled only for the confirm tool's web profile")
 
 
 def _validate_setting_tables(data: dict[str, Any]) -> None:

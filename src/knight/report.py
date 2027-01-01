@@ -4033,6 +4033,8 @@ CONFIRM_SAYS = {
                "for another system",
     "no_answer": "No status came back, which proves nothing about the value",
     "other": "A status other than 2xx, 401 or 403 came back, which proves nothing about the value",
+    "tls_failed": "The secure connection to that system did not hold, for one because no authority Knight trusts vouches for its certificate, so "
+                  "the value was not sent, which proves nothing about it; the one try this label has is used up",
 }
 # The fingerprint word is computed here, at report time, from the sealed records the chain vouches for, and the harness
 # writes nothing for it (`_fingerprint`): the address the confirming call reached and the closed words recon recorded
@@ -4292,7 +4294,7 @@ def _confirms(chain: _Chain, calls: list[Ran], asks: dict[str, list[Ran]],
         group = [(entry, data, body), ask, *read]
         got: list[Part] = [_v(word, "name")] + ([f" (HTTP status {code})"] if code is not None else [])
         lines = [_fact(chain.claim("call", [seq, *_done(group)], _call_hashes(group)), _v(label, OBTAIN_LABEL_KIND),
-                       ": the confirming call sent the value sealed for it to ", _v(target, "host"), " at ", _v(address, "address"),
+                       ": the confirming call " + ("did not send" if word == "tls_failed" else "sent") + " the value sealed for it to ", _v(target, "host"), " at ", _v(address, "address"),
                        f", port {port}, and got ", *got, ". ", CONFIRM_SAYS[word], ". Fingerprint ", _v(fingerprint, "name"), ": ",
                        FINGERPRINT_SAYS[fingerprint], CONFIRM_ADVICE)]
         verdict = verdicts.get(entry["seq"])

@@ -1,5 +1,5 @@
 """Knight's own confirm tool, containers/confirm/confirm.py: one GET with a value read from standard input as a bearer token,
-four result words, and nothing of the reply kept but its body's SHA-256 and length; its parser, parse.confirm_v1; and
+five result words, and nothing of the reply kept but its body's SHA-256 and length; its parser, parse.confirm_v1; and
 its profile, profiles/web/confirm.bearer.yaml, with its catalog entry.
 
 The tool runs here in process, with this interpreter, against a loopback stand-in server on 127.0.0.1 that keeps the
@@ -68,8 +68,11 @@ def _load(name: str, path: Path) -> ModuleType:
 
 @pytest.fixture
 def mod() -> ModuleType:
-    """confirm.py, fresh for each test."""
-    return _load("confirm_under_test", FOLDER / "confirm.py")
+    """confirm.py, fresh for each test, with `harden` replaced."""
+    tool = _load("confirm_under_test", FOLDER / "confirm.py")
+    # It cannot be undone, and the process here is pytest's own. Its own tests below load the tool as it is.
+    tool.harden = lambda: None
+    return tool
 
 
 def http(status: str, body: bytes = b"", headers: tuple[tuple[str, str], ...] = ()) -> bytes:
@@ -200,7 +203,7 @@ def held(mod, monkeypatch) -> list[bytearray]:
 
 
 def args(at: int, /, **given: str) -> list[str]:
-    values = {"host": "127.0.0.1", "host-header": f"{NAME}:{at}", "port": str(at), "path": PATH, "label": LABEL,
+    values = {"host": "127.0.0.1", "scheme": "http", "host-header": f"{NAME}:{at}", "port": str(at), "path": PATH, "label": LABEL,
               "form": "jwt", **given}
     return ["bearer", *[part for flag, value in values.items() for part in (f"--{flag}", value)]]
 
@@ -262,7 +265,7 @@ def free_port() -> int:
     return port
 
 
-# --- the tool: one request, four words ---------------------------------------------------------------------------
+# --- the tool: one request, five words ---------------------------------------------------------------------------
 
 
 def test_a_302_gives_other_with_its_code_and_no_redirect_is_followed(mod, standin, connects, held, capsys, monkeypatch):
@@ -584,20 +587,172 @@ def test_a_fault_names_its_type_only_and_the_value_is_still_zeroed(mod, standin,
     assert _value_places(out, err, argv) == [] and bytes(held[0]) == bytes(len(VALUE))
 
 
+# --- the tool under https -------------------------------------------------------------------------------------------
+# The far end's certificate is checked against the bundle the image ships (BUNDLE), for the name in the Host header, the
+# one the gate approved, before the value is written. tests/tlsstandin.py serves the far end under a test authority, and
+# BUNDLE is pointed at that authority's file. Each test below failed before: the tool took no --scheme and spoke plain http.
+
+@pytest.fixture
+def authority(tmp_path):
+    from tlsstandin import Authority
+
+    (tmp_path / "authority").mkdir()
+    return Authority(tmp_path / "authority")
+
+
+@pytest.fixture
+def secure(request):
+    """A TLS stand-in on a context, closed at the test's end."""
+    from tlsstandin import TLSStandIn
+
+    def make(context: Any, answer: Callable[[Any, bytes], Any]) -> Any:
+        s = TLSStandIn(context, answer)
+        request.addfinalizer(s.close)
+        return s
+
+    return make
+
+
+def test_https_sends_the_value_once_the_certificate_holds_for_the_approved_name(mod, authority, secure, held, capsys, monkeypatch):
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    context, _ = authority.leaf(NAME)
+    asked: list[Any] = []
+    context.sni_callback = lambda sock, name, ctx: asked.append(name)
+    s = secure(context, lambda message, raw: http("200 OK", b"{}"))
+    code, out, err, _ = run(mod, capsys, monkeypatch, args(s.port, scheme="https"))
+    assert (code, err) == (0, "") and one_line(out) == {"tool": "confirm", "op": "bearer", "result": "accepted", "http_status": None,
+                                                        "body_sha256": hashlib.sha256(b"{}").hexdigest(), "body_bytes": 2, "body_whole": True}
+    (raw,) = s.requests
+    assert BEARER.findall(raw) == [VALUE] and f"\r\nHost: {NAME}:{s.port}\r\n".encode() in raw
+    assert asked == [NAME] and s.versions[0] in ("TLSv1.2", "TLSv1.3") and bytes(held[0]) == bytes(len(VALUE))
+
+
+@pytest.mark.parametrize("case", ["another authority", "another name", "out of date", "the pinned bundle", "no tls at all"])
+def test_a_secure_connection_that_does_not_hold_is_tls_failed_and_the_value_is_never_sent(mod, authority, secure, held, tmp_path, capsys,
+                                                                                         monkeypatch, case):
+    from tlsstandin import Authority, PlainHTTP
+
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    if case == "another authority":
+        (tmp_path / "other").mkdir()
+        context, _ = Authority(tmp_path / "other", label="Another authority").leaf(NAME)
+    elif case == "another name":
+        context, _ = authority.leaf("other.lab.test")
+    elif case == "out of date":
+        context, _ = authority.leaf(NAME, expired=True)
+    else:
+        context, _ = authority.leaf(NAME)
+    if case == "the pinned bundle":
+        # The image's own bundle, which does not hold the test authority, while the two settings a default store reads
+        # name it: the tool reads neither.
+        monkeypatch.setattr(mod, "BUNDLE", str(FOLDER / "cacert.pem"))
+        monkeypatch.setenv("SSL_CERT_FILE", str(authority.bundle))
+        monkeypatch.setenv("SSL_CERT_DIR", str(authority.bundle.parent))
+    s: Any = PlainHTTP() if case == "no tls at all" else secure(context, lambda message, raw: http("200 OK"))
+    try:
+        code, out, err, _ = run(mod, capsys, monkeypatch, args(s.port, scheme="https"))
+    finally:
+        if case == "no tls at all":
+            s.close()
+    assert (code, err) == (0, "")
+    assert one_line(out) == {"tool": "confirm", "op": "bearer", "result": "tls_failed", "http_status": None, "body_sha256": None,
+                             "body_bytes": None, "body_whole": None}
+    # What reached the far end holds no byte of the value, and the tool's own buffer is zeroed.
+    assert VALUE not in b"".join(s.read if case == "no tls at all" else s.requests) and bytes(held[0]) == bytes(len(VALUE))
+
+
+def test_a_far_end_that_refuses_after_the_handshake_is_no_answer_since_the_value_was_sent(mod, authority, secure, capsys, monkeypatch):
+    # Under TLS 1.3 a server that wants the client's certificate says so only after the client has finished its side, so
+    # the request is written first. tls_failed there would say that the value was not sent.
+    import ssl
+
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    context, _ = authority.leaf(NAME)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.load_verify_locations(cafile=str(authority.bundle))
+    s = secure(context, lambda message, raw: http("200 OK"))
+    code, out, err, _ = run(mod, capsys, monkeypatch, args(s.port, scheme="https"))
+    assert (code, err) == (0, "") and one_line(out)["result"] == "no_answer" and s.requests == []
+
+
+def test_a_far_end_that_closes_in_the_handshake_or_keeps_silent_is_no_answer(mod, authority, capsys, monkeypatch):
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    monkeypatch.setattr(mod, "SOCKET_SECONDS", 1)
+    for closes in (True, False):
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            port = server.getsockname()[1]
+
+            def far_end(server=server, closes=closes) -> None:
+                conn, _ = server.accept()
+                with conn:
+                    conn.recv(65536)
+                    if not closes:
+                        conn.settimeout(5)
+                        conn.recv(1)
+
+            far = threading.Thread(target=far_end, daemon=True)
+            far.start()
+            code, out, err, _ = run(mod, capsys, monkeypatch, args(port, scheme="https"))
+            far.join(10)
+        assert (code, err) == (0, "") and one_line(out)["result"] == "no_answer", closes
+
+
+def test_the_https_context_trusts_the_bundle_alone_with_the_checks_on(mod, authority, monkeypatch):
+    import ssl
+
+    assert mod.BUNDLE == "/opt/knight/cacert.pem"
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    context = mod.tls_context()
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname is True
+    assert context.minimum_version >= ssl.TLSVersion.TLSv1_2 and len(context.get_ca_certs()) == 1
+
+
+def test_the_host_header_names_the_port_only_when_it_is_not_the_schemes_own(mod):
+    for scheme, port in (("http", "80"), ("https", "443")):
+        assert mod.arguments(args(1, scheme=scheme, port=port, **{"host-header": NAME})).name == NAME
+    assert mod.arguments(args(1, scheme="https", port="443", **{"host-header": "[2001:db8::1]"})).name == "2001:db8::1"
+    for scheme, port in (("http", "443"), ("https", "80"), ("ftp", "80"), ("HTTPS", "443")):
+        with pytest.raises(mod.Refused):
+            mod.arguments(args(1, scheme=scheme, port=port, **{"host-header": NAME}))
+
+
+# A dump of a crashed process is piped to a collector whatever the core limit says, so the process turns its dumpable
+# flag off before it reads the value, as the sign-in tool does. Failed before: the tool had no harden.
+def test_a_run_that_cannot_turn_off_its_dumps_is_a_fault_with_nothing_read_or_sent(mod, connects, capsys, monkeypatch):
+    def fail() -> None:
+        raise OSError("prctl failed")
+
+    monkeypatch.setattr(mod, "harden", fail)
+    code, out, err, stdin = run(mod, capsys, monkeypatch, args(8080))
+    assert (code, out, err) == (1, "", f"{mod.FAILED}OSError\n") and stdin.buffer.tell() == 0 and connects == []
+
+
+def test_harden_is_the_sign_in_tools(monkeypatch):
+    def body(path: Path) -> str:
+        [function] = [node for node in ast.parse(path.read_text(encoding="utf-8")).body if isinstance(node, ast.FunctionDef) and node.name == "harden"]
+        return "\n".join(ast.dump(node) for node in function.body[1:])
+
+    # tests/test_signin.py holds what that function does, in a child process too; here the two are held equal.
+    assert body(FOLDER / "confirm.py") == body(ROOT / "containers/signin" / "signin.py")
+    tool = _load("confirm_hardened", FOLDER / "confirm.py")
+    assert tool.PR_SET_DUMPABLE == 4
+
+
 def test_the_folder_holds_the_one_entry_and_imports_only_the_standard_library_with_no_process_file_or_environment():
-    assert sorted(p.name for p in FOLDER.iterdir()) == ["Dockerfile", "confirm.py"]
+    assert sorted(p.name for p in FOLDER.iterdir()) == ["Dockerfile", "cacert.pem", "confirm.py"]
     tree = ast.parse((FOLDER / "confirm.py").read_text(encoding="utf-8"))
     imported = {alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
     imported |= {node.module.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module}
     assert imported <= set(sys.stdlib_module_names) | {"__future__"}
-    # Plain http alone: no TLS, no URL client that follows a redirect or keeps a cookie, no process, file or environment.
-    assert not imported & {"subprocess", "os", "shutil", "tempfile", "pathlib", "urllib", "http", "ssl"}
+    # No URL client that follows a redirect or keeps a cookie, no process, file or environment.
+    assert not imported & {"subprocess", "os", "shutil", "tempfile", "pathlib", "urllib", "http"}
     names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
     attributes = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
     assert not names & {"open", "exec", "eval", "compile", "__import__", "environ", "getenv"}
     assert not attributes & {"environ", "getenv", "putenv"}
     dockerfile = (FOLDER / "Dockerfile").read_text(encoding="utf-8")
-    assert "COPY --chmod=0555 confirm.py /opt/knight/confirm.py" in dockerfile and "cacert" not in dockerfile
+    assert "COPY --chmod=0555 confirm.py /opt/knight/confirm.py" in dockerfile and "COPY cacert.pem /opt/knight/cacert.pem" in dockerfile
     assert 'ENTRYPOINT ["/opt/knight/confirm.py"]' in dockerfile and "USER 65534:65534" in dockerfile
 
 
@@ -610,7 +765,7 @@ def test_the_tools_copies_are_the_scopes_and_the_parsers():
     system = schema["$defs"]["scope"]["properties"]["obtain"]["properties"]["systems"]["items"]["properties"]["path"]
     assert ("^" + tool.PATH.pattern + "$", tool.MAX_PATH) == (system["pattern"], system["maxLength"])
     assert tool.MAX_REPLY == parse.CONFIRM_BODY_MAX == BODY_MAX and tool.RESULTS == parse.CONFIRM_RESULTS and tool.OPS == parse.CONFIRM_OPS
-    assert tool.REFUSED_STATUSES == parse.CONFIRM_REFUSED
+    assert tool.REFUSED_STATUSES == parse.CONFIRM_REFUSED and tuple(tool.DEFAULT_PORT) == scope.OBTAIN_SCHEMES
     mcp = _load("mcp_call_copies", ROOT / "containers/mcp-call" / "mcp_call.py")
     assert (tool.VALUE.pattern, tool.MAX_VALUE, tool.FRAME_HEADER) == (mcp.TOKEN.pattern, mcp.MAX_TOKEN, mcp.FRAME_HEADER)
 
@@ -637,8 +792,9 @@ def line(row: Any) -> bytes:
     ({**ANSWERED, "body_bytes": BODY_MAX}, None),
     (UNANSWERED, {"record": "bearer", "state": "no_answer", "http_status": None, "body_sha256": None, "body_bytes": None,
                   "body_whole": None, "nonce": "5e" * 32, "basis": {"record": "observed"}}),
+    ({**UNANSWERED, "result": "tls_failed"}, None),
 ])
-def test_the_parser_keeps_the_four_words_with_the_code_for_other_alone(row, record):
+def test_the_parser_keeps_the_five_words_with_the_code_for_other_alone(row, record):
     records = parse.confirm_v1(line(row))
     parsers.check_records("confirm_v1", records)
     assert len(records) == 1 and records[0]["state"] == row["result"] and records[0]["http_status"] == row["http_status"]
@@ -650,6 +806,8 @@ def test_the_parser_keeps_the_four_words_with_the_code_for_other_alone(row, reco
 
 @pytest.mark.parametrize("row", [
     {**ANSWERED, "result": "Accepted"},
+    {**ANSWERED, "result": "tls_failed"},
+    {**UNANSWERED, "result": "tls_failed", "http_status": 200},
     {**ANSWERED, "result": "accepted by the server"},
     {**ANSWERED, "result": "other"},
     {**ANSWERED, "http_status": 200},
@@ -737,7 +895,7 @@ def test_an_output_past_the_input_cap_is_refused_before_it_is_read(monkeypatch):
 
 # --- the profile and the catalog ---------------------------------------------------------------------------------
 
-SLOTS = {"resolved_ip": "192.0.2.10", "confirm.host_header": "billing.lab.test:8080", "confirm.path": PATH,
+SLOTS = {"resolved_ip": "192.0.2.10", "confirm.scheme": "http", "confirm.host_header": "billing.lab.test:8080", "confirm.path": PATH,
          "ai.obtain_form": "jwt"}
 
 
@@ -756,14 +914,16 @@ def test_the_bearer_profile_loads_and_its_command_line_binds_the_label_and_form_
     assert "credential_delivery" not in data and "broker" not in data and "reads_key_once" not in data
     call = {"port": 8080, "obtain": LABEL}
     argv = prof.argv(call, SLOTS)
-    assert argv == ["confirm", "bearer", "--host", "192.0.2.10", "--host-header", "billing.lab.test:8080", "--port", "8080",
+    assert argv == ["confirm", "bearer", "--host", "192.0.2.10", "--scheme", "http", "--host-header", "billing.lab.test:8080", "--port", "8080",
                     "--path", PATH, "--label", LABEL, "--form", "jwt"]
     # Another label or another form is another argument hash; no argument can carry a value.
     other = prof.argv({**call, "obtain": "deploy-key"}, SLOTS)
     assert profile.args_sha256(argv) != profile.args_sha256(other)
     assert not any(VALUE.decode() in arg for arg in argv)
+    # So is another scheme: a signature for https never covers a run that sends the value readable, nor the other way.
+    assert profile.args_sha256(argv) != profile.args_sha256(prof.argv(call, {**SLOTS, "confirm.scheme": "https"}))
     # The tool takes the profile's command line, less the tool's own name, as it is.
-    assert mod.arguments(argv[1:]) == mod.Target("bearer", "192.0.2.10", "billing.lab.test:8080", 8080, PATH, LABEL, "jwt")
+    assert mod.arguments(argv[1:]) == mod.Target("bearer", "192.0.2.10", "http", "billing.lab.test", "billing.lab.test:8080", 8080, PATH, LABEL, "jwt")
     # A call that names no label has no --label, and the tool refuses it before it reads a frame.
     bare = prof.argv({"port": 8080}, SLOTS)
     assert "--label" not in bare
@@ -798,9 +958,9 @@ def test_a_confirm_profile_names_its_label_and_only_it_passes_the_confirm_slots(
     data.pop("argv_when_set")
     with pytest.raises(profile.ProfileError, match=r"^a confirm profile is a web lane profile with an obtain_ref input, the label it confirms$"):
         profile.validate(data, "web", "confirm")
-    for slot in ("{confirm.path}", "{confirm.host_header}"):
+    for slot in ("{confirm.scheme}", "{confirm.path}", "{confirm.host_header}"):
         data = _replay()
         for argv in data["argv_by_profile"].values():
             argv.extend(["--extra", slot])
-        with pytest.raises(profile.ProfileError, match=r"^slots \{confirm\.path\} and \{confirm\.host_header\} are filled only for the confirm tool's web profile$"):
+        with pytest.raises(profile.ProfileError, match=r"^slots \{confirm\.scheme\}, \{confirm\.path\} and \{confirm\.host_header\} are filled only for the confirm tool's web profile$"):
             profile.validate(data, "web", "replay")

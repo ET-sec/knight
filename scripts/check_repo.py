@@ -1563,7 +1563,7 @@ def check_authority_tls(errors: list[str]) -> None:
 # the folder a COPY makes the COPY's mode, so a first COPY --chmod=0444 into /opt/knight leaves it unenterable by the
 # image's user (the in-image pyrit proof of 2026-12-03). A profile that takes a credential
 # (credential_delivery) builds from one of them, so a secret never goes out on a client that cannot check a certificate.
-TOOL_TRUST_FOLDERS = ("agent-scan", "caldera-import", "browser-signin", "canary", "ffuf", "garak", "github-org", "jwt_tool", "grpcurl", "mcp-call", "mcpfuzz", "oidcflow", "pyrit", "signin", "smugglex", "wcvs")
+TOOL_TRUST_FOLDERS = ("agent-scan", "caldera-import", "browser-signin", "canary", "confirm", "ffuf", "garak", "github-org", "jwt_tool", "grpcurl", "mcp-call", "mcpfuzz", "oidcflow", "pyrit", "signin", "smugglex", "wcvs")
 # The folders of those whose upstream signs nothing (config/supply/trust.yaml, kind none): supply._checked_adds has each
 # fetch its tool by an ADD line that names the file's SHA-256, which BuildKit checks and never unpacks. Such a line is
 # taken in a stage before the last, for one plain file name in /tmp (_checked_fetch). What it fetched has one way into

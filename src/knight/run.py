@@ -433,7 +433,7 @@ NO_TOKEN_SERVER = ("this profile of the token table names no one MCP server inpu
 NO_CONFIRM_KEY = ("this confirm profile takes no value on its standard input, the one way an obtained value reaches the "
                   "confirm tool, so no value can be handed to it")
 NO_CONFIRM_LABEL = "a confirm call names the label it confirms in its obtain input, and this call names none"
-NO_CONFIRM_SYSTEM = ("this confirm call's label names no one sound obtain.systems entry of the signed scope, a plain http "
+NO_CONFIRM_SYSTEM = ("this confirm call's label names no one sound obtain.systems entry of the signed scope, an http or https "
                      "bearer_api system with a path Knight can pass as one argument, so there is nothing it may reach")
 CONFIRM_ELSEWHERE = ("a confirm call reaches only the one system the signed scope names for its label, at that system's "
                      "target and port, and this call's target or port is another")
@@ -4851,7 +4851,7 @@ def _lab_bundle(prof: profile.Profile, network: str, extra: dict[str, Any], sche
     reads (`network == lab.NETWORK`), its image ships the pinned bundle (lab.BUNDLE_BUILDS) and the lab keeps an
     authority, and the call's `scheme` is https (an http lab call reads nothing of the lab's, so an
     expired authority never refuses one); else {}, and the tool reads the pinned bundle alone. The scheme is the scope entry's signed
-    one, or, for a sign-in and every web lane call, whose scope names none, the call's own typed input, which the gate and the
+    one (a confirm call's among them, from its obtain.systems entry), or, for a sign-in and every other web lane call, whose scope names none, the call's own typed input, which the gate and the
     approval bound; no other input and no environment value reaches the test. The run record names the bundle's SHA-256 (lab_bundle_sha256) on every call it is handed to: `extra` is
     _execute's record, written here so _execute grows by no line. `read` gives the lab's bundle (lab.bundle when None, looked up at the call). An
     authority the lab cannot vouch for raises a fatal RunError, evaluated in box.run's call, before any tool starts, and so
@@ -7641,17 +7641,18 @@ def token_check_slots(prof: profile.Profile, values: dict[str, Any], call: dict[
 
 def confirm_slots(prof: profile.Profile, values: dict[str, Any], call: dict[str, Any], egress_port: int | None,
                   verified_scope: dict[str, Any]) -> dict[str, str]:
-    """{confirm.path} and {confirm.host_header} (profile.CONFIRM_SLOTS) for a confirm call, from the one obtain.systems
+    """{confirm.scheme}, {confirm.path} and {confirm.host_header} (profile.CONFIRM_SLOTS) for a confirm call, from the one obtain.systems
     entry of the signed scope the label's one obtain.secrets entry names; {} for a profile of any other tool.
 
     `values` is prof.values of the call's inputs, so a label already full matched profile.OBTAIN_LABEL; a call that
     names none is refused in NO_CONFIRM_LABEL. A scope whose obtain block scope.obtain_problem refuses, no secrets entry
-    or several with the label, no system or several with the entry's id, and a system that is not a plain http
+    or several with the label, no system or several with the entry's id, and a system that is not an http or https
     bearer_api one, whose path does not full match AI_PATH within AI_MAX_PATH characters, whose port is not a whole
     number from 1 to 65535 or whose target gives no Host header AI_HOST_HEADER full matches are refused in
     NO_CONFIRM_SYSTEM; a system whose target is not the call's or whose port is not its `egress_port`, the one port the
     guard opens, in CONFIRM_ELSEWHERE. The gate holds the same target and port (policy/gate.rego confirm_reaches_system).
-    The Host header is built as ai_slots builds it, from the canonical target and the port under http.
+    The scheme is the signed entry's and no input of the call names one, so the command line, and with it the approval, says whether
+    the value goes out readable. The Host header is built as ai_slots builds it, from the canonical target and the port under that scheme.
     """
     if prof.data.get("tool") != profile.CONFIRM_TOOL:
         return {}
@@ -7662,19 +7663,20 @@ def confirm_slots(prof: profile.Profile, values: dict[str, Any], call: dict[str,
     if system is None or scope.obtain_problem(verified_scope) is not None:
         raise profile.ProfileError(NO_CONFIRM_SYSTEM)
     target, port, path = system.get("target"), system.get("port"), system.get("path")
-    if system.get("scheme") != "http" or system.get("kind") != "bearer_api" or not isinstance(target, str):
+    scheme = system.get("scheme")
+    if scheme not in scope.OBTAIN_SCHEMES or system.get("kind") != "bearer_api" or not isinstance(target, str):
         raise profile.ProfileError(NO_CONFIRM_SYSTEM)
     if not (isinstance(path, str) and len(path) <= AI_MAX_PATH and AI_PATH.fullmatch(path)) or type(port) is not int or not 1 <= port <= 65535:
         raise profile.ProfileError(NO_CONFIRM_SYSTEM)
     if target != call.get("target") or port != egress_port:
         raise profile.ProfileError(CONFIRM_ELSEWHERE)
     try:
-        header = findings.host_header(records.canonical_target(target), "http", port)
+        header = findings.host_header(records.canonical_target(target), scheme, port)
     except records.RecordError:
         raise profile.ProfileError(NO_CONFIRM_SYSTEM) from None
     if not AI_HOST_HEADER.fullmatch(header):
         raise profile.ProfileError(NO_CONFIRM_SYSTEM)
-    return {"confirm.path": path, "confirm.host_header": header}
+    return {"confirm.scheme": scheme, "confirm.path": path, "confirm.host_header": header}
 
 
 def obtain_slots(prof: profile.Profile, values: dict[str, Any], verified_scope: dict[str, Any]) -> dict[str, str]:
@@ -9879,7 +9881,7 @@ def _execute(
                 prof, argv, image, isolation, name=tool_name, timeout=time_limit, stopped=stopped, deadline=hard, clock=lambda: credential._now(),
                 commit=commit_call, step=budget.step, **({} if capture is None else {"consume": capture}), **({"inputs": sent} if sent else {}),
                 **({} if token is None and password is None else {"credential": token if token is not None else stdin_frames(password, owner_password, relay_key, kept)}),
-                **({} if launch is None else {"egress": launch}), **_lab_bundle(prof, network, extra, values.get("scheme") if account or call.get("lane") == "identity" or call.get("lane") == "web" else _signed_scheme(call.get("lane"), mcp, ai)),
+                **({} if launch is None else {"egress": launch}), **_lab_bundle(prof, network, extra, slots.get("confirm.scheme", values.get("scheme")) if account or call.get("lane") == "identity" or call.get("lane") == "web" else _signed_scheme(call.get("lane"), mcp, ai)),
                 **({} if model_pipe is None else {"consume": model_pipe.consume, "pipe": model_pipe.feed}), **({} if relay_tag is None else {"relay": relay_for(prof, relay_tag, address, egress_port, target, call_markers(prof), slots.get("account.path"), relay_key)}),
             ), daemon_id=ident["id"], spend=call_class(call, prof, catalog_raw) == "exploit", deadline=hard, stopped=stopped, call_id=call_id, credential=bool(account or token_row), filed=lambda: bool(audit.halted(call["engagement"]) or (lane_stopped and lane_stopped()) or (run_killed and run_killed())), keep_output=unparsed_cap(output_cap, token=token, password=password, piped=model_pipe is not None, framed=prof.output_manifest is not None or capture is not None), wait=budget.left))
         except (guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:

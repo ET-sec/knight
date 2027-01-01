@@ -314,6 +314,7 @@ BEFORE = {
     "agent-scan": BUNDLE_CHECK,
     "caldera-import": BUNDLE_CHECK,
     "canary": BUNDLE_CHECK,
+    "confirm": BUNDLE_CHECK,
     "github-org": BUNDLE_CHECK,
     "grpcurl": BUNDLE_CHECK,
     "mcp-call": BUNDLE_CHECK,
