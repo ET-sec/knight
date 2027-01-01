@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from knight import nuclei_list, nuclei_rows, parse, profile
+from knight import nuclei_list, nuclei_rows, parse, profile, wire
 
 ROOT = Path(__file__).resolve().parents[1]
 FOLDER = ROOT / "containers/nuclei"
@@ -103,15 +103,27 @@ def test_a_call_may_list_templates_by_their_ids_and_the_image_picks_the_same(sca
     """What a fresh call of knight verify asks. Failed before: the pick was a word of severity alone."""
     for name in (name for name in profile.NUCLEI_SETS if name != nuclei_list.SERVICES):
         ids = list(nuclei_list.sets()[name])
-        for some in (ids[:1], ids[-1:], list(reversed(ids[:3])), ids):
+        for some in (ids[:1], ids[-1:], list(reversed(ids[:3])), ids[:3000]):
             checks = ",".join(some)
             same_pick(scan, name, checks, 3000)
             assert set(nuclei_list.picked(name, checks)) == set(some) and nuclei_list.takes(name, checks) and nuclei_list.by_id(checks)
             # In the list's order, whatever order the call names them in, so one pick has one sum.
             assert list(nuclei_list.picked(name, checks)) == [id_ for id_ in ids if id_ in some]
-            # And as one argument of a command line, which Linux holds to 128 KiB, the whole set included.
-            assert len(checks) < 128 * 1024 and scan.IDS.fullmatch(checks)
+            assert scan.IDS.fullmatch(checks)
     assert not set(nuclei_list.CHECKS) & set(nuclei_list.every())
+
+
+def test_a_list_of_ids_longer_than_one_argument_of_the_wire_is_refused_before_anything_runs():
+    """Failed before: the whole detect set by its ids, 83,175 characters, passed the profile, and the wire then refused the argument with an error
+    no call expects."""
+    ids = list(nuclei_list.sets()["detect"])
+    n = next(k for k in range(1, len(ids)) if len(",".join(ids[:k + 1])) > wire.MAX_ARG)
+    text = ",".join(ids[:n])
+    assert nuclei_list.MAX_IDS == wire.MAX_ARG and 3000 < n < len(ids) and nuclei_list.takes("detect", text) and not nuclei_list.takes("detect", f"{text},{ids[n]}")
+    prof = profile.load("infra", "nuclei", catalog_profile="detect")
+    wire.header(prof.binary, prof.argv({"scheme": "http", "port": 3000, "checks": text}, SLOTS)[1:], 1, [("stdout", 1)])
+    with pytest.raises(profile.ProfileError, match="65536 characters at most"):
+        prof.argv({"scheme": "http", "port": 3000, "checks": ",".join(ids)}, SLOTS)
 
 
 def test_ids_the_set_does_not_hold_pick_nothing_in_knight_and_in_the_image(scan):

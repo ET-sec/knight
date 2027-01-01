@@ -250,6 +250,13 @@ def test_the_first_fresh_calls_ask_for_the_matched_templates_and_no_other():
     for name in (name for name in infra.SETS if name != "services"):
         held = [{**finding(template), "found_by": {"profile": name}} for template in nuclei_list.sets()[name]]
         assert set(nuclei_list.picked(name, infra.matched(held))) == set(nuclei_list.sets()[name]), name
+    # More matches than one argument carries are asked by the widest pick of theirs, which holds them all, and never by half a list.
+    many = [{**finding(template), "found_by": {"profile": "detect"}} for template in nuclei_list.sets()["detect"]]
+    assert infra.matched(many) == "all" and nuclei_list.by_id(infra.matched(many[:3000]))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(nuclei_list, "MAX_IDS", 10)
+        severe = [f for f in many if f["standards"]["severity"] in ("medium", "critical")]
+        assert infra.matched(severe) == "medium" and {f["standards"]["template"] for f in severe} <= set(nuclei_list.picked("detect", "medium"))
     talk = {**finding(next(iter(nuclei_list.sets()["services"]))), "found_by": {"profile": "services"}}
     assert infra.matched([talk]) == "all"
 
