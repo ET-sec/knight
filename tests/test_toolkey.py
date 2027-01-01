@@ -989,7 +989,8 @@ def test_remove_on_a_closed_engagement_and_spend_with_a_bad_slot_or_key_id_are_r
         with pytest.raises(toolkey.ToolKeyError) as exc:
             toolkey.spend(ENGAGEMENT, given, key_id, fresh)
         assert str(exc.value) == f"engagement {ENGAGEMENT}: the slot given is no slot of the token table, so nothing is spent"
-    for given in (key_id.upper(), key_id[:-1], key_id + "0", "g" * 16, "", 7, None):
+    # The capital stands for itself: an id drawn as digits alone is the same in capitals.
+    for given in ("A" + key_id[1:], key_id[:-1], key_id + "0", "g" * 16, "", 7, None):
         with pytest.raises(toolkey.ToolKeyError) as exc:
             toolkey.spend(ENGAGEMENT, name, given, fresh)
         assert str(exc.value) == (f"engagement {ENGAGEMENT} slot {name}: the key id given is not 16 lower-case hexadecimal "
@@ -1791,7 +1792,7 @@ def test_spend_obtained_takes_no_token_slot_and_the_token_spends_take_no_obtain_
         assert str(exc.value) == f"engagement {ENGAGEMENT}: {NOT_CONFIRM}, so nothing is spent", given
     # A key id that is not 16 lower-case hexadecimal digits, or that the slot's file does not hold, spends nothing.
     with pytest.raises(toolkey.ToolKeyError, match="the key id given is not 16 lower-case hexadecimal digits"):
-        toolkey.spend_obtained(ENGAGEMENT, "confirm.bearer", OBTAIN_SLOT, obtained_id.upper(), now, entries)
+        toolkey.spend_obtained(ENGAGEMENT, "confirm.bearer", OBTAIN_SLOT, "A" + obtained_id[1:], now, entries)
     with pytest.raises(toolkey.ToolKeyError, match=f"holds key {obtained_id}, and the call opened key {'0' * 16}"):
         toolkey.spend_obtained(ENGAGEMENT, "confirm.bearer", OBTAIN_SLOT, "0" * 16, now, entries)
     assert key_entries() == before
