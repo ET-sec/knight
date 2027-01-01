@@ -906,6 +906,15 @@ def _safety_rate(data: dict, entry: dict) -> str:
             return (f"1 request at a time, no rate per second, at most {before + objects * each}: {before} to sign in and check, then {each} for each object, "
                     f"its {rounds} rounds {gap} second apart")
         return f"1 request at a time, at most {most}" + ("" if data["catalog_profile"] == "account" else f", its {rounds} rounds {gap} second apart")
+    if data["build"] == "confirm":
+        # confirm.py makes one connection and writes one request on it, from the one place that sends.
+        tool = (ROOT / "containers/confirm" / "confirm.py").read_text()
+        for word in ("thread", "Thread", "asyncio", "gather(", "subprocess", "multiprocessing", "concurrent", "selectors", "os.fork"):
+            assert word not in tool, f"containers/confirm/confirm.py names {word}; say in docs/SAFETY.md what it sends at once"
+        assert "--rate" not in tool and "--rate" not in argv, "containers/confirm/confirm.py takes a rate; say it in docs/SAFETY.md"
+        assert (tool.count("sock.connect("), tool.count("sock.sendall(")) == (1, 1), "confirm.py sends from other places; count them here"
+        assert data["estimate"]["requests_at_least"] == {"bearer": 1}
+        return "1 request"
     if data["build"] == "oidcflow":
         # oidcflow.py sends each request once the reply to the last is read, in one thread: the discovery document, at most MAX_AUTHORIZE
         # authorize requests and one exchange.

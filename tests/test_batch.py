@@ -97,7 +97,10 @@ def test_a_batch_covers_only_the_ranks_it_lists(home, tmp_path, keys, capsys, do
     assert [i["rank"] for i in json.loads(out.read_text())["items"]] == [1]
     result = run.execute(dict(calls[0], rank=2), verified(path, keys), keys[1], batch_doc=json.loads(out.read_text()))
     assert result.status == "refused"
-    assert "does not approve rank 2" in result.reasons[0]
+    assert "does not approve rank 2" in result.reasons[0] and result.reasons[0].endswith("--ranks 2, or knight approve --call")
+    # A confirm of a plan is never signed by itself (run.CONFIRM_BY_BATCH), so its words name the one road there is.
+    with pytest.raises(batch.BatchError, match="does not approve rank 2 .*--ranks 2$"):
+        batch.expand(json.loads(out.read_text()), dict(calls[0], tool="confirm"), {"sha256": doc["sha256"], "rank": 2}, "operator-1", keys[1], verified(path, keys))
 
 
 @pytest.mark.parametrize(

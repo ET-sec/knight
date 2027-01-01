@@ -93,9 +93,7 @@ attack that did not run, is not the label's, or returned no value leaves nothing
 to compare with. Every reason ends in OBTAINED_CAVEAT, at ten of ten and at
 none: a repeat across fresh sessions does not show that the value is real.
 knight verify --ai calls it on a second tier run (verifier),
-and findings.collect judges each such verdict again with it; the shipped
-confirm profile keeps that run from starting in this release
-(run.NO_CONFIRM_KEY).
+and findings.collect judges each such verdict again with it.
 """
 
 from __future__ import annotations

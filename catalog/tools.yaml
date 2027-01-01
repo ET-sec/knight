@@ -1311,7 +1311,7 @@ catalog:
     confirm:
       lanes: [web]
       class: exploit
-      status: proposed
+      status: current
       origin: in_house
       code: confirm/
       license: Apache-2.0
@@ -1321,8 +1321,8 @@ catalog:
       profile_never_auto:
         bearer: [credential_use]
       single_port: [bearer]
-      last_reviewed: 2026-12-06
-      notes: Knight's own confirm tool in containers/confirm/, standard library only, as containers/canary/ is. The bearer profile makes one attempt with a value a second tier call sealed into its slot, one plain http GET of the path the signed scope's obtain.systems entry names for the value's label, at that system's target and port, with the value as a bearer token in the Authorization header, and reports one of four closed words (accepted for a 2xx, refused for 401 or 403, no_answer for no status, other for any other status, with its code). It follows no redirect, keeps no cookie, and keeps only the reply body's SHA-256 and length. The value reaches the tool only as one frame on its standard input, never in its arguments. The run loop opens the label's slot to write that frame only for a confirm profile that names that delivery, which the bearer profile does not yet, so every call to it is refused before the gate; a label is confirmed at most once. Parser confirm_v1. The gate refuses the tool because its status is proposed. The bearer profile is exploit class web work with the never-auto effect credential_use, so once promoted it runs only on its own signed approval and only on knight-net
+      last_reviewed: 2026-12-31
+      notes: Knight's own confirm tool in containers/confirm/, standard library only, as containers/canary/ is. The bearer profile makes one attempt with a value a second tier call sealed into its slot, one GET of the path the signed scope's obtain.systems entry names for the value's label, at that system's target and port and over its scheme, with the value as a bearer token in the Authorization header, and reports one of six closed words (accepted for a 2xx, refused for 401 or 403, no_answer for no status, other for any other status, with its code, tls_failed for a secure connection that did not hold, with the value not sent, not_sent when the tool could not make itself ready). Under https it checks the certificate against Knight's pinned bundle before the value is written. It follows no redirect, keeps no cookie, and keeps only the reply body's SHA-256 and length. The value reaches the tool only as one frame on its standard input, never in its arguments. The run loop opens the label's slot to write that frame, and the command line names which sealed value it is, so an approval covers that one alone; a label is confirmed at most once. Parser confirm_v1. The bearer profile is exploit class web work with the never-auto effect credential_use, so it runs only on its own signed approval and only on knight-net
     directory-paths:
       lanes: [identity]
       class: analyze

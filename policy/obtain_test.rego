@@ -176,8 +176,7 @@ test_a_call_naming_no_label_is_judged_as_before if {
 # A confirm call names a label by the confirm profile's own obtain input and sends the value sealed for
 # it to the one obtain.systems entry the label's secrets entry names. It carries no ai_endpoint, so the gate holds it by
 # a rule of its own: the consent hash, exactly one secrets entry with the label, an endpoint named in that entry, and
-# the entry's one system at the call's target and egress_port. The tests read the catalog with the confirm entry
-# current (g.confirm_current), as only the status refuses it today. Each test failed before: the gate refused every
+# the entry's one system at the call's target and egress_port. Each test failed before: the gate refused every
 # confirm call that named a label as one that carries no ai_endpoint.
 confirming(value) := object.union(g.confirm_signed, {"egress_port": 8080, "inputs": {"port": 8080, "obtain": value}})
 
@@ -185,9 +184,9 @@ confirm_scope := object.union(g.scope, {"obtain": block})
 
 confirm_block(b) := object.union(object.remove(confirm_scope, ["obtain"]), {"obtain": b})
 
-confirm_allowed(call, s) if gate.allow with input as call with data.scope as s with time.now_ns as g.noon with data.catalog.tools as g.confirm_current
+confirm_allowed(call, s) if gate.allow with input as call with data.scope as s with time.now_ns as g.noon
 
-confirm_reasons(call, s) := r if r := gate.deny with input as call with data.scope as s with time.now_ns as g.noon with data.catalog.tools as g.confirm_current
+confirm_reasons(call, s) := r if r := gate.deny with input as call with data.scope as s with time.now_ns as g.noon
 
 elsewhere(value, target, port) := sprintf("a confirm call reaches only the one obtain.systems entry the signed scope names for label %s, at that system's target and port, and the call's target %s and egress_port %s are not those of exactly one such entry", [json.marshal(value), json.marshal(target), json.marshal(port)])
 
@@ -197,10 +196,6 @@ test_a_confirm_call_for_its_labels_system_is_allowed_and_no_endpoint_is_asked_of
 
 	# The second tier's rule for an endpoint is not the confirm's: no ai_endpoint is needed, and one given changes nothing.
 	confirm_allowed(object.union(confirming(label), {"ai_endpoint": "other-assistant"}), confirm_scope)
-
-	# Proposed, it is still refused for its status alone.
-	not gate.allow with input as confirming(label) with data.scope as confirm_scope with time.now_ns as g.noon
-	g.confirm_proposed in gate.deny with input as confirming(label) with data.scope as confirm_scope with time.now_ns as g.noon
 }
 
 test_a_confirm_call_is_refused_at_another_target_or_port_than_its_labels_system if {

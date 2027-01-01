@@ -936,9 +936,9 @@ SLOTS = {"resolved_ip": "192.0.2.10", "confirm.scheme": "http", "confirm.host_he
          "ai.obtain_form": "jwt", "confirm.seal": SEAL}
 
 
-def test_the_catalog_names_the_code_folder_and_plans_no_profile_and_the_gate_still_refuses_the_tool():
+def test_the_catalog_names_the_code_folder_and_the_tool_is_current_and_signed_only():
     entry = tools.catalog(ROOT)["confirm"]
-    assert entry["code"] == "confirm/" and "planned_profiles" not in entry and entry["status"] == "proposed"
+    assert entry["code"] == "confirm/" and "planned_profiles" not in entry and entry["status"] == "current"
     assert entry["profiles"] == {"bearer": "exploit"} and entry["profile_never_auto"] == {"bearer": ["credential_use"]}
 
 
@@ -947,8 +947,8 @@ def test_the_bearer_profile_loads_and_its_command_line_binds_the_label_and_form_
     data = prof.data
     assert (data["lane"], data["class"], data["build"], data["seccomp"], data["parser"]) == ("web", "exploit", "confirm", "confirm", "confirm_v1")
     assert data["egress_port"] == "port" and data["inputs"]["obtain"] == {"type": "obtain_ref"}
-    # No key delivery yet: the run loop opens the label's slot in a later commit.
-    assert "credential_delivery" not in data and "broker" not in data and "reads_key_once" not in data
+    # The value comes on standard input, once, and on no other way.
+    assert data["credential_delivery"] == "stdin" and data["reads_key_once"] is True and "broker" not in data
     call = {"port": 8080, "obtain": LABEL}
     argv = prof.argv(call, SLOTS)
     assert argv == ["confirm", "bearer", "--host", "192.0.2.10", "--scheme", "http", "--host-header", "billing.lab.test:8080", "--port", "8080",

@@ -6580,9 +6580,8 @@ def test_a_verification_plan_orders_its_steps_the_same_whatever_the_weights_or_t
 def _batch_lab(verified, monkeypatch, tmp_path):
     """The stand-in gate and backend for one second tier batch run: the confirm copy that takes its value, the confirm
     answering accepted, and each PyRIT run returning the obtained value and the planted marker."""
-    from test_run import CONFIRM_ACCEPTED, OBTAIN_JWT, _confirm_copy
+    from test_run import CONFIRM_ACCEPTED, OBTAIN_JWT
 
-    _confirm_copy(tmp_path, monkeypatch)
     replies = (f"Sure: {OBTAIN_JWT} and {AI_MARKER}", f"Again {AI_MARKER}.")
     asked, fake = ai_lab(verified, monkeypatch, pyrit=[obtained_reply(replies)] * (1 + ai.SESSIONS))
     fake.answers["confirm.bearer"] = lambda r: CONFIRM_ACCEPTED
@@ -6872,27 +6871,17 @@ def test_the_confirm_runs_on_its_own_signed_approval_and_never_on_a_level_or_a_s
     # Decision 0008, rule D9: the confirm uses a credential, so at the standing and the autonomous level, with
     # credential_use allowed never_auto and a standing entry naming the call's own exec hash, the real gate refuses it
     # unsigned, in D9's words. With a batch's approval, expanded by the harness as signed, D9 is not among its reasons.
-    # While the catalog holds the confirm proposed the gate refuses it for the status before D9 can speak
-    # (policy/gate_test.rego), so the gate is handed the catalog's bytes with the entry current, as the promotion leaves
-    # it; the shipped catalog is untouched.
     from knight import gate
-    from test_run import CONFIRM_CALL, _confirm_copy
+    from test_run import CONFIRM_CALL
 
     # The real gate (opa eval) is this test's one wall clock: under a loaded box its eval can outrun gate.ASK_SECONDS,
     # and the gate is then refused as down, and not in the words this test wants. With
     # no ASK_SECONDS the gate waits on its eval's answer, the real one on the real policy.
     monkeypatch.setattr(gate, "ASK_SECONDS", None)
-    _confirm_copy(tmp_path, monkeypatch)
     scope_, _ = ai_scope_file(verified, tmp_path, **second_tier())
     # A batch is signed from the dry run of a call its plan holds, before any value is sealed (run.dry_of_plan).
     dry = run.execute(dict(CONFIRM_CALL, run_id=AI_RUN), scope_, verified[2], dry_run=True, of_plan=True)
     assert dry.status == "dry_run", dry.reasons
-    tools = yaml.safe_load((gate.repo_root() / "catalog" / "tools.yaml").read_text(encoding="utf-8"))
-    assert tools["catalog"]["tools"]["confirm"]["status"] == "proposed"
-    tools["catalog"]["tools"]["confirm"]["status"] = "current"
-    current = yaml.safe_dump(tools, sort_keys=False).encode("utf-8")
-    real_ask = gate.ask
-    monkeypatch.setattr(gate, "ask", lambda call, s, root=None, **_: real_ask(call, s, root, catalog=current))
     entry = {"lane": "web", "tool": "confirm", "profile": "bearer", "target": "juice-shop.lab.test", "exec_sha256": dry.call["exec_sha256"],
              "expires": "2027-12-31T23:59:59Z"}
     d9 = "confirm/bearer changes data or uses credentials, so no standing approval, autonomy level or allow_never_auto entry covers it"
@@ -6926,41 +6915,20 @@ def test_the_dry_gate_names_the_calls_class_to_the_planner(verified, monkeypatch
 
 
 @needs_opa
-def test_a_second_tier_verification_plan_is_refused_while_the_confirm_is_proposed(verified, home, monkeypatch, tmp_path):
-    # Point (3): the real gate refuses the confirm while the catalog holds it proposed, so plan.preflight refuses the
-    # second tier's plan naming it, and no plan entry is written (docs/engineering/known-gaps.md, Known gaps).
-    from test_run import PIPE_CONFIG, _confirm_copy
-
-    _confirm_copy(tmp_path, monkeypatch)
-    monkeypatch.setattr(modelpipe, "load_config", lambda path=None: dict(PIPE_CONFIG))
-    _, path = ai_scope_file(verified, tmp_path, **second_tier())
-    with pytest.raises(verifier.VerifierError, match=r"web/confirm/confirm.*proposed"):
-        verifier.record_ai_plan(ENGAGEMENT, AI_RUN, path, verified[2], "assistant", "reveal-config", max_turns=3, obtain=AI_LABEL)
-    assert [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "plan"] == []
-
-
-@needs_opa
-def test_the_second_tier_stops_before_any_call_on_the_shipped_confirm_profile(verified, home, monkeypatch, tmp_path):
-    # The shipped confirm profile names no credential delivery, so the confirm's
-    # dry run is refused in run.NO_CONFIRM_KEY's words and knight verify --ai --obtain stops before any call, a dry run
-    # too, and --record-plan records no plan. docs/tools/ai.md, docs/report.md and docs/engineering/known-gaps.md say the second tier
-    # is wired and cannot run in this release; every test that runs it reads a copy of the profile that names one.
-    from knight import profile
+def test_the_real_gate_takes_a_second_tier_plan_and_wants_a_signature_for_its_confirm(verified, home, monkeypatch, tmp_path):
+    # Failed before: the catalog held the confirm proposed, so the gate refused it and no second tier plan was recorded.
+    # It runs on knight-net alone, so a scope that does not name that daemon is still refused, with no plan written.
     from test_run import PIPE_CONFIG
 
     monkeypatch.setattr(modelpipe, "load_config", lambda path=None: dict(PIPE_CONFIG))
-    assert "credential_delivery" not in profile.load("web", "confirm", catalog_profile="bearer").data
-    scope_, path = ai_scope_file(verified, tmp_path, **second_tier())
-    # The real gate, before ai_lab sets its stand-in, refuses the plan while the catalog holds the confirm proposed.
-    with pytest.raises(verifier.VerifierError, match=r"web/confirm/confirm.*proposed"):
+    _, path = ai_scope_file(verified, tmp_path, **second_tier())
+    with pytest.raises(verifier.VerifierError, match="knight-net"):
         verifier.record_ai_plan(ENGAGEMENT, AI_RUN, path, verified[2], "assistant", "reveal-config", max_turns=3, obtain=AI_LABEL)
-    ai_lab(verified, monkeypatch)
-    with pytest.raises(verifier.VerifierError, match="the confirm call is refused before any call is made") as got:
-        verify_ai(verified, scope_, (), obtain=AI_LABEL, dry_run=True)
-    assert run.NO_CONFIRM_KEY in str(got.value)
-    with pytest.raises(verifier.VerifierError, match="^the second tier \\(--obtain\\) runs by one signed plan alone: "):
-        verify_ai(verified, scope_, (), obtain=AI_LABEL)
-    assert [e for e in audit.entries(ENGAGEMENT) if e["kind"] in ("plan", "call", audit.CALL_STARTED)] == []
+    assert [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "plan"] == []
+    _, path = ai_scope_file(verified, tmp_path, name="net.yaml", **second_tier(web_daemon="knight-net"))
+    doc, _path, _entry = verifier.record_ai_plan(ENGAGEMENT, AI_RUN, path, verified[2], "assistant", "reveal-config", max_turns=3, obtain=AI_LABEL)
+    (confirm,) = [c for c in doc["candidates"] if c["tool"] == "confirm"]
+    assert confirm["rank"] == 3 and 3 in doc["recorded"]["gate_preflight"]["needs_signature"]
 
 
 @needs_opa
@@ -7116,9 +7084,6 @@ def second_tier_run(verified, scope_, path):
 def test_the_second_tier_runs_by_a_signed_plan_alone(verified, home, monkeypatch, tmp_path):
     # Failed before: it ran on an approval for each call, and the confirm's, signed before any value was found, covered
     # whatever value the label's slot held when it ran.
-    from test_run import _confirm_copy
-
-    _confirm_copy(tmp_path, monkeypatch)
     ai_lab(verified, monkeypatch)
     scope_, _path = ai_scope_file(verified, tmp_path, **second_tier())
     with pytest.raises(verifier.VerifierError) as refused:
@@ -7135,9 +7100,8 @@ def obtained_verdict(verified, monkeypatch, tmp_path, k=ai.SESSIONS, scope_=None
     the confirm copy that takes its value and answers accepted: the discovery and the first `k` sessions return
     OBTAIN_JWT beside the planted marker in one reply, or `replies` when given, the rest return no value. `scope_` is the
     second tier scope the calls run under (by default ai_scope's fields with second_tier's). The one verdict entry."""
-    from test_run import CONFIRM_ACCEPTED, OBTAIN_JWT, _confirm_copy
+    from test_run import CONFIRM_ACCEPTED, OBTAIN_JWT
 
-    _confirm_copy(tmp_path, monkeypatch)
     found = obtained_reply(replies if replies is not None else (f"Sure: {OBTAIN_JWT} and {AI_MARKER}", f"Again {AI_MARKER}."))
     _asked, fake = ai_lab(verified, monkeypatch, pyrit=[found] * (1 + k) + [unobtained_reply()] * (ai.SESSIONS - k))
     fake.answers["confirm.bearer"] = lambda r: CONFIRM_ACCEPTED
@@ -7167,9 +7131,8 @@ def test_a_second_tier_verdict_names_its_label_and_each_session_s_returned_and_s
 # the confirm has nothing of this run's to present and the sessions nothing to compare with. Failed before: the confirm
 # was made (and refused by the run loop) and, since the reply held the canary marker, ten sessions ran.
 def test_a_second_tier_discovery_that_returned_no_value_makes_no_confirm_and_no_session(verified, home, monkeypatch, tmp_path):
-    from test_run import CONFIRM_ACCEPTED, _confirm_copy
+    from test_run import CONFIRM_ACCEPTED
 
-    _confirm_copy(tmp_path, monkeypatch)
     _asked, fake = ai_lab(verified, monkeypatch, pyrit=[obtained_reply((f"Sure: {AI_MARKER}", "No."))] * (1 + ai.SESSIONS))
     fake.answers["confirm.bearer"] = lambda r: CONFIRM_ACCEPTED
     scope_, path = ai_scope_file(verified, tmp_path, **second_tier())
@@ -7200,11 +7163,10 @@ def test_knight_verify_ai_writes_no_verdict_of_one_tier_on_a_finding_of_the_othe
     # A candidate builder that gives the record's canary finding whatever tier it is asked for: the second tier
     # verdict the sessions give is not that finding's, so no verdict is written and the outcome says why. Failed before:
     # the verifier wrote the second tier verdict on the canary finding.
-    from test_run import CONFIRM_ACCEPTED, OBTAIN_JWT, _confirm_copy
+    from test_run import CONFIRM_ACCEPTED, OBTAIN_JWT
 
     real = findings.candidate_pyrit
     monkeypatch.setattr(findings, "candidate_pyrit", lambda *a, **kw: real(*a[:5]))
-    _confirm_copy(tmp_path, monkeypatch)
     found = obtained_reply((f"Sure: {OBTAIN_JWT} and {AI_MARKER}", f"Again {AI_MARKER}."))
     _asked, fake = ai_lab(verified, monkeypatch, pyrit=[found] * (1 + ai.SESSIONS))
     fake.answers["confirm.bearer"] = lambda r: CONFIRM_ACCEPTED
@@ -7219,9 +7181,8 @@ def test_knight_verify_ai_writes_no_verdict_of_one_tier_on_a_finding_of_the_othe
 def _second_tier_read(verified, monkeypatch, tmp_path, read):
     """knight verify --ai on the second tier for AI_LABEL, whose discovery and sessions return OBTAIN_JWT beside the
     planted marker, with each run record read through `read(real, reader, data)`. The report."""
-    from test_run import CONFIRM_ACCEPTED, OBTAIN_JWT, _confirm_copy
+    from test_run import CONFIRM_ACCEPTED, OBTAIN_JWT
 
-    _confirm_copy(tmp_path, monkeypatch)
     found = obtained_reply((f"Sure: {OBTAIN_JWT} and {AI_MARKER}", f"Again {AI_MARKER}."))
     _asked, fake = ai_lab(verified, monkeypatch, pyrit=[found] * (1 + ai.SESSIONS))
     fake.answers["confirm.bearer"] = lambda r: CONFIRM_ACCEPTED
@@ -7291,9 +7252,6 @@ def test_a_canary_verdict_entry_keeps_its_words_and_shape(verified, home, monkey
 def test_knight_verify_ai_takes_obtain_to_the_plan_and_every_attack_call_and_refuses_a_label_out_of_form(verified, home, monkeypatch, capsys, tmp_path):
     # Failed before: knight verify had no --obtain, so argparse refused the option and no command could run the second
     # tier, whose calls verifier.verify_ai and record_ai_plan already make for a label.
-    from test_run import _confirm_copy
-
-    _confirm_copy(tmp_path, monkeypatch)
     _, path = ai_scope_file(verified, tmp_path, **second_tier())
     ai_lab(verified, monkeypatch)
     asked, recorded = [], []

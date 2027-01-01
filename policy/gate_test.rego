@@ -1258,27 +1258,19 @@ test_a_scope_with_no_operator_can_never_be_signed_for if {
 	not wants_signature_with(object.union(exploit, {"planned": true}), object.remove(scope, ["operator"]))
 }
 
-# --- the confirm tool: proposed, with one bearer profile -------------------------
+# --- the confirm tool, with one bearer profile -------------------------------------
 # Knight's own confirm tool sends one request carrying a value a second tier call sealed into its slot, to the one
-# system the signed scope names for that value's label. It enters the catalog as proposed, which the gate refuses
-# whatever else the call carries, with one catalog profile, bearer: exploit class web work that uses a credential, so
-# once promoted it runs only on its own signed approval (d9_signed_only) and only on knight-net (web_exploit). Each
-# test below failed before the catalog named confirm: the gate refused the call as a tool the catalog does not list.
+# system the signed scope names for that value's label. Its one catalog profile, bearer, is exploit class web work that
+# uses a credential, so it runs only on its own signed approval (d9_signed_only) and only on knight-net (web_exploit).
 confirm := object.union(recon, {"lane": "web", "tool": "confirm", "profile": "bearer", "egress_port": 3000, "planned": true, "args_sha256": "aaa", "exec_sha256": "eee", "daemon": "knight-net"})
 
 confirm_signed := object.union(confirm, {"approval": object.union(signoff, {"lane": "web", "tool": "confirm", "profile": "bearer"})})
 
-confirm_proposed := "tool \"confirm\" has status \"proposed\", which the gate refuses"
-
 confirm_d9 := "confirm/bearer changes data or uses credentials, so no standing approval, autonomy level or allow_never_auto entry covers it: it runs only on its own signed approval"
 
-# The catalog with the entry promoted, as the procedure in docs/maintenance.md leaves it once the tool, its parser,
-# its image and its live test land. The tests use it only to show what the status alone decides today.
-confirm_current := object.union(data.catalog.tools, {"confirm": object.union(data.catalog.tools.confirm, {"status": "current"})})
-
-test_the_confirm_tool_is_proposed_exploit_class_web_work_that_uses_a_credential if {
+test_the_confirm_tool_is_current_exploit_class_web_work_that_uses_a_credential if {
 	tool := data.catalog.tools.confirm
-	tool.status == "proposed"
+	tool.status == "current"
 	tool.lanes == ["web"]
 	tool.class == "exploit"
 	tool.origin == "in_house"
@@ -1290,33 +1282,36 @@ test_the_confirm_tool_is_proposed_exploit_class_web_work_that_uses_a_credential 
 	not "never_auto" in object.keys(tool)
 }
 
-test_a_confirm_call_is_refused_for_its_status_while_proposed_even_signed_on_knight_net if {
-	# A tool the gate does not run has no lane and no one-port profile for the gate, so the lane and the port are
-	# refused beside the status, and each of the three follows from the status alone.
+test_a_proposed_tool_has_no_lane_and_no_port_even_signed_on_knight_net if {
+	# A tool the gate does not run has no lane and no one-port profile for the gate, so the lane and the port are refused
+	# beside the status, and each of the three follows from the status alone. The entry is the confirm tool's under a
+	# made-up name, so no promotion of a real one takes the case away.
+	proposed := object.union(data.catalog.tools.confirm, {"status": "proposed"})
+	tools := object.union(data.catalog.tools, {"made-up": proposed})
 	every call in [confirm, confirm_signed] {
-		not allowed(call)
-		reasons(call) == {
-			confirm_proposed,
-			"lane \"web\" may not use \"confirm\"",
-			"\"confirm\" may reach the whole address, so egress_port 3000 is refused; only single_port profiles carry one",
-		}
+		made_up := object.union(call, {"tool": "made-up"})
+		not allowed(made_up) with data.catalog.tools as tools
+		found := reasons(made_up) with data.catalog.tools as tools
+		{
+			"tool \"made-up\" has status \"proposed\", which the gate refuses",
+			"lane \"web\" may not use \"made-up\"",
+			"\"made-up\" may reach the whole address, so egress_port 3000 is refused; only single_port profiles carry one",
+		} - found == set()
 	}
-
-	# The status alone refuses the signed call: with the entry current it runs, and no reason is given.
-	allowed(confirm_signed) with data.catalog.tools as confirm_current
-	count(reasons(confirm_signed)) == 0 with data.catalog.tools as confirm_current
 }
 
-test_a_current_confirm_call_would_run_only_on_its_own_signed_approval_on_knight_net if {
+test_a_confirm_call_runs_only_on_its_own_signed_approval_on_knight_net if {
+	allowed(confirm_signed)
+	count(reasons(confirm_signed)) == 0
 	s := object.union(scope, {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use", "off_plan"]}})
-	gate.d9_signed_only with input as confirm with data.scope as s with time.now_ns as noon with data.catalog.tools as confirm_current
-	not allowed_with(confirm, s) with data.catalog.tools as confirm_current
-	confirm_d9 in reasons_with(confirm, s) with data.catalog.tools as confirm_current
-	allowed_with(confirm_signed, s) with data.catalog.tools as confirm_current
+	gate.d9_signed_only with input as confirm with data.scope as s with time.now_ns as noon
+	not allowed_with(confirm, s)
+	confirm_d9 in reasons_with(confirm, s)
+	allowed_with(confirm_signed, s)
 	every daemon in ["lanes", "knight-re"] {
 		elsewhere := object.union(confirm_signed, {"daemon": daemon})
-		not allowed(elsewhere) with data.catalog.tools as confirm_current
-		sprintf("confirm/bearer is exploit class web work, which runs only on knight-net (decision 0020, as amended); the harness reports daemon %s", [daemon]) in reasons(elsewhere) with data.catalog.tools as confirm_current
+		not allowed(elsewhere)
+		sprintf("confirm/bearer is exploit class web work, which runs only on knight-net (decision 0020, as amended); the harness reports daemon %s", [daemon]) in reasons(elsewhere)
 	}
 }
 

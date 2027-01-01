@@ -42,12 +42,8 @@
 # The value never reaches an argument, an environment variable or a file.
 # The tool reads it as one frame on its standard input, copies it once into
 # the one request and zeroes both buffers. The run loop opens the label's
-# slot for a confirm profile that names credential_delivery stdin, spends it
-# at the call's commit and confirms a label at most once (run.key_route,
-# run.confirm_once). This profile names no credential_delivery yet, so the
-# run loop refuses every call to it before the gate (run.NO_CONFIRM_KEY) and
-# no value reaches the tool, and the gate refuses the tool while its catalog
-# status is proposed.
+# slot once the gate has allowed the call, spends it at the call's commit and
+# confirms a label at most once (run.key_route, run.confirm_once).
 #
 # The tool sends one request, follows no redirect, keeps no cookie and
 # retries nothing; the request is cut at 20 seconds. It prints a result word,
@@ -80,6 +76,10 @@ inputs:
   op: {type: enum, values: [bearer], default: bearer}
   port: {type: port}
   obtain: {type: obtain_ref}
+# The value reaches the tool on its standard input, once, and on no other way
+# (scripts/check_repo.py OBTAIN_KEY_PROFILES allows this profile alone).
+credential_delivery: stdin
+reads_key_once: true
 argv_by_profile:
   bearer: [confirm, bearer, --host, "{resolved_ip}", --scheme, "{confirm.scheme}", --host-header, "{confirm.host_header}", --port, "{inputs.port}", --path, "{confirm.path}"]
 argv_when_set:

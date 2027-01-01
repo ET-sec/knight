@@ -319,7 +319,7 @@ def expand(batch: dict[str, Any], call: dict[str, Any], ref: dict[str, Any] | No
         raise BatchError("batch lists no items")
     matching = [i for i in items if isinstance(i, dict) and i.get("rank") == ref["rank"]]
     if len(matching) != 1:
-        raise BatchError(f"batch does not approve rank {ref['rank']} of plan {ref['sha256'][:12]}; approve it with knight approve --plan --ranks {ref['rank']}, or knight approve --call" if not matching else f"batch lists rank {ref['rank']} more than once")
+        raise BatchError(f"batch does not approve rank {ref['rank']} of plan {ref['sha256'][:12]}; approve it with knight approve --plan --ranks {ref['rank']}{'' if call.get('tool') == 'confirm' else ', or knight approve --call'}" if not matching else f"batch lists rank {ref['rank']} more than once")
     item = matching[0]
     for field in BOUND:
         if item.get(field) != call.get(field):

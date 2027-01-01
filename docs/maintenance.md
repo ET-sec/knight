@@ -148,8 +148,8 @@ A slice pull request adds its own entry to `merged_slices` at the top of `config
 | `policy_tests` | 1282 | count of policy_tests |
 | `required_checks` | nineteen | count of required_ci_jobs |
 | `catalog_tools` | 58 | count of catalog_tools |
-| `catalog_current` | 46 | count of catalog_status:current |
-| `catalog_proposed` | 12 | count of catalog_status:proposed |
+| `catalog_current` | 47 | count of catalog_status:current |
+| `catalog_proposed` | 11 | count of catalog_status:proposed |
 | `catalog_grandfathered` | one | count of catalog_grandfathered |
 | `catalog_lanes` | 13 | count of catalog_lanes |
 | `catalog_in_house` | 18 | count of catalog_origin:in_house |

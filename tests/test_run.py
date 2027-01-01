@@ -26367,11 +26367,9 @@ def test_a_note_request_the_reserve_refused_says_reserve(verified, home, monkeyp
 # toolkey.open_obtained and handed to the tool as one frame on its standard input, to the one obtain.systems entry the
 # label's secrets entry names, at that system's target and port; the slot is spent at the commit (toolkey.spend_obtained)
 # and the start entry names the label. A second confirm call for a label whose chain holds a confirming start is refused
-# (CONFIRM_ONCE), whatever became of the first. The shipped profile names no key delivery yet (check_repo's
-# check_tool_trust holds a profile that takes a credential to a folder that ships the pinned bundle, and containers/confirm/ speaks
-# plain http and ships none), so these tests read a copy that names it, as tests/test_modelpipe.py relay_profile reads
-# its copy. Each test below failed before: the run loop had no confirm route, so a confirm profile that named the stdin
-# delivery was refused as no row of the token table, and the confirm slots stayed unfilled.
+# (CONFIRM_ONCE), whatever became of the first. Each test below failed before: the run loop had no confirm route, so a
+# confirm profile that named the stdin delivery was refused as no row of the token table, and the confirm slots stayed
+# unfilled.
 CONFIRM_CALL = {"engagement": "lab-001", "run_id": "c1", "lane": "web", "tool": "confirm", "profile": "bearer",
                 "target": "juice-shop.lab.test", "inputs": {"port": 8080, "obtain": "billing-api-key"}}
 CONFIRM_DEPLOY = "AKIA" + "Q" * 16
@@ -26380,20 +26378,11 @@ CONFIRM_ACCEPTED = (json.dumps({"tool": "confirm", "op": "bearer", "result": "ac
                                 "nonce": hashlib.sha256(b"confirm nonce").hexdigest()}) + "\n").encode()
 
 
-_SHIPPED_READ = profile.read
-
-
-def _confirm_copy(tmp_path, monkeypatch):
-    """The shipped confirm profile read from a copy that names the stdin key delivery."""
-    data = copy.deepcopy(profile.load("web", "confirm", catalog_profile="bearer").data)
-    data["credential_delivery"] = "stdin"
-    data["reads_key_once"] = True
-    folder = tmp_path / "copied" / "profiles" / "web"
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / "confirm.bearer.yaml").write_text(yaml.safe_dump(data))
-    real_read = profile.read
-    monkeypatch.setattr(profile, "read", lambda lane, tool, r=None, catalog_profile=None: real_read(lane, tool, tmp_path / "copied" if tool == "confirm" else r, catalog_profile))
-    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+def _confirm_keyless():
+    """The confirm profile as it would be without its key delivery: no value could reach the tool."""
+    shipped = profile.read("web", "confirm", None, "bearer")[0]
+    assert shipped.credential_delivery == "stdin" and shipped.data["reads_key_once"] is True
+    return profile.Profile({k: v for k, v in shipped.data.items() if k not in ("credential_delivery", "reads_key_once")})
 
 
 def _seal_done(signed, value, label="billing-api-key", plan=None, close=None, run_id=None):
@@ -26425,11 +26414,10 @@ def _bound(plan=None):
 
 @pytest.fixture
 def confirm_world(verified, home, tmp_path, monkeypatch, request):
-    """The confirm profile's copy that takes its value on standard input, a signed scope with the obtain block, the
+    """A signed scope with the obtain block, the
     label's slot holding OBTAIN_JWT, the gate allowing, the stand-in tool answering accepted, and spies on what the
     harness opens and stores: a SimpleNamespace. Given the indirect param "unsealed", the slot is left empty and
     key_id None, for a test that seals the value itself."""
-    _confirm_copy(tmp_path, monkeypatch)
     monkeypatch.setattr(run.gate, "ask", lambda call, s, *args, **kwargs: run.gate.Decision(True, []))
     # Exploit class work runs on a rootless daemon alone.
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=True))
@@ -26755,9 +26743,9 @@ def test_a_confirm_call_reaches_only_its_labels_system_and_names_a_label(confirm
         got = run.execute(world.call(), signed, world.public, dry_run=True)
         assert got.status == "refused" and got.reasons == [run.NO_CONFIRM_SYSTEM], (systems, got.reasons)
     assert world.fake.runs == [] and world.opened == [] and _confirm_starts() == []
-    # The shipped profile, which names no key delivery, is refused too: no value can reach it.
-    monkeypatch.setattr(profile, "read", _SHIPPED_READ)
-    assert "credential_delivery" not in profile.read("web", "confirm", None, "bearer")[0].data
+    # A profile that names no key delivery is refused too: no value can reach its tool.
+    keyless, real_read = _confirm_keyless(), profile.read
+    monkeypatch.setattr(profile, "read", lambda lane, tool, *a, **k: (keyless, *real_read(lane, tool, *a, **k)[1:]) if tool == "confirm" else real_read(lane, tool, *a, **k))
     got = run.execute(world.call(), world.signed, world.public)
     assert got.status == "refused" and got.reasons == [run.NO_CONFIRM_KEY], got.reasons
 
@@ -27367,14 +27355,13 @@ def test_a_stdin_confirm_profile_that_is_not_the_confirm_row_is_refused_outside_
 def test_key_route_refuses_each_confirm_fault_alone_before_anything_is_read(tmp_path, monkeypatch):
     # run.py:3067 at 6b794e499: inside run.execute, confirm_slots refuses a call with no label as well, so only a call
     # to key_route itself holds its own refusal.
-    _confirm_copy(tmp_path, monkeypatch)
     stdin = profile.read("web", "confirm", None, "bearer")[0]
-    shipped = _SHIPPED_READ("web", "confirm", None, "bearer")[0]
+    keyless = _confirm_keyless()
     call, inputs = copy.deepcopy(CONFIRM_CALL), dict(CONFIRM_CALL["inputs"])
-    assert stdin.credential_delivery == "stdin" and shipped.credential_delivery != "stdin"
-    # The control: the copy that takes its key on standard input, the confirm row and a label is routed.
+    assert stdin.credential_delivery == "stdin" and keyless.credential_delivery is None
+    # The control: the shipped profile, which takes its key on standard input, the confirm row and a label is routed.
     assert run.key_route(stdin, call, inputs) == (toolkey.CONFIRM, "billing-api-key")
-    faults = [(shipped, inputs, run.NO_CONFIRM_KEY), (stdin, {"port": 8080}, run.NO_CONFIRM_LABEL),
+    faults = [(keyless, inputs, run.NO_CONFIRM_KEY), (stdin, {"port": 8080}, run.NO_CONFIRM_LABEL),
               (stdin, dict(inputs, obtain=None), run.NO_CONFIRM_LABEL)]
     for prof, given, reason in faults:
         with pytest.raises(profile.ProfileError) as refused:

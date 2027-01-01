@@ -42,8 +42,10 @@ test_a_mark_the_gate_cannot_read_holds_every_profile if {
 }
 
 test_a_proposed_tool_keeps_its_own_reason_alone if {
-	i := {"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": "confirm", "profile": "bearer", "target": "juice-shop"}
-	found := gate.deny with input as i with data.scope as s.lab_scope with data.catalog.tools.confirm.proposed_profiles as ["bearer"] with time.now_ns as noon
-	"tool \"confirm\" has status \"proposed\", which the gate refuses" in found
-	not held_reason("confirm", "bearer") in found
+	# A made-up tool, so no promotion of a real one takes the case away.
+	tools := object.union(data.catalog.tools, {"made-up": object.union(data.catalog.tools.confirm, {"status": "proposed", "proposed_profiles": ["bearer"]})})
+	i := {"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": "made-up", "profile": "bearer", "target": "juice-shop"}
+	found := gate.deny with input as i with data.scope as s.lab_scope with data.catalog.tools as tools with time.now_ns as noon
+	"tool \"made-up\" has status \"proposed\", which the gate refuses" in found
+	not held_reason("made-up", "bearer") in found
 }

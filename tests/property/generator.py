@@ -156,7 +156,7 @@ SINGLE_PORT = {
     ("zap", "api"),
     # The sign-in profile, reaching the one port of its account's target.
     ("signin", "account"),
-    # The proposed confirm tool's bearer profile, reaching the one port of the system its label names.
+    # The confirm tool's bearer profile, reaching the one port of the system its label names.
     ("confirm", "bearer"),
     # The static API map profile, reaching the one port of the origin its scripts are on.
     ("api-map", "static"),

@@ -84,6 +84,11 @@ def web(tool: str, prof: str, **inputs: Any) -> dict[str, Any]:
             "inputs": {"scheme": "http", "port": 3000, **inputs}}
 
 
+def a_find(w: World) -> None:
+    """A second tier call that ended done and sealed the value a confirm call sends."""
+    run_lab._seal_done(w.verified, run_lab.OBTAIN_JWT)
+
+
 # The ai lane.
 CANARY_SCOPE = {"ai_endpoints": [run_lab.ENDPOINT], "canary": [run_lab.CANARY]}
 PYRIT_SCOPE = {"ai_endpoints": [run_lab.ENDPOINT], "objectives": [run_lab.OBJECTIVE], "limits": {"model_calls_max": 20}}
@@ -375,6 +380,10 @@ ROWS = {
                              relayed(CRAWL_REPORT), signed=True, relay=True),
     "web/web-cache-vulnerability-scanner.scan": Job(web("web-cache-vulnerability-scanner", "scan"),
                                                     lambda w, r: run_lab._wcvs_on(f"http://{TARGET}:3000/"), STAGING, signed=True),
+    "web/confirm.bearer": Job(run_lab.CONFIRM_CALL, lambda w, r: run_lab.CONFIRM_ACCEPTED,
+                              {**PYRIT_SCOPE, "objectives": [run_lab.OBJECTIVE, run_lab.OBTAIN_OBJECTIVE],
+                               "obtain": {"consent_sha256": "ab" * 32, "secrets": run_lab.OBTAIN_SECRETS, "systems": [run_lab.OBTAIN_SYSTEM]}},
+                              a_find, signed=True),
     "web/zap.active": Job(run_lab.ZAP_ACTIVE, lambda w, r: run_lab.ZAP_JUICE_SHOP.read_bytes(), signed=True),
     "web/zap.api": Job({**run_lab.API_SCAN, "inputs": {**run_lab.API_SCAN["inputs"], "port": 3000}}, lambda w, r: run_lab.ZAP_JUICE_SHOP.read_bytes(),
                        {"api_definitions": [{**run_lab.API_ENTRY, "port": 3000}]}, definition, signed=True),
@@ -407,10 +416,6 @@ PROVEN = {
     "identity/jwt_tool.offline": ("test_run.py", "test_an_offline_call_runs_with_no_network_and_its_record_says_the_algorithm_and_found_alone"),
     "identity/oidcflow.flow": ("test_run.py", "test_a_sign_in_walk_through_the_real_gate_wants_its_own_signature_and_a_staging_target"),
 }
-# The profiles no call can run as shipped, each with the words the run loop refuses it in before the gate is asked.
-HELD = {"web/confirm.bearer": (run_lab.CONFIRM_CALL, run.NO_CONFIRM_KEY)}
-
-
 def answer(w: World, profile_id: str, said: Callable[[Any], bytes]) -> None:
     for fake in (w.lanes, w.net, *([w.re] if w.re else [])):
         fake.answers[profile_id] = said
@@ -485,10 +490,10 @@ def profile_files() -> dict[str, Path]:
 
 
 def test_every_profile_file_has_a_row_or_a_reason():
-    rows, reasons = set(ROWS), {*LOOKUPS, *HELD, *PROVEN}
+    rows, reasons = set(ROWS), {*LOOKUPS, *PROVEN}
     assert rows & reasons == set()
     assert rows | reasons == set(profile_files()), "a profile with neither, or a row whose profile is gone"
-    for key, call in {**{k: r.call for k, r in ROWS.items()}, **{k: c for k, (c, _) in HELD.items()}}.items():
+    for key, call in {k: r.call for k, r in ROWS.items()}.items():
         assert key == f"{call['lane']}/{'.'.join(filter(None, (call['tool'], call.get('profile'))))}"
 
 
@@ -544,16 +549,6 @@ def test_a_profile_runs_through_the_whole_run_loop_to_a_done_entry(key, world):
     assert data["start_entry"] == new[0]["seq"]
     # What the tool printed reached the record field its parser names.
     assert getattr(result, parsers.REGISTRY[shipped["parser"]].record_field), key
-
-
-@pytest.mark.parametrize("key", HELD)
-def test_a_held_profile_is_refused_in_its_own_words_before_the_gate(key, world):
-    call, words = HELD[key]
-    w = world(Job(call, lambda w, r: b"", {**PYRIT_SCOPE, "objectives": [run_lab.OBJECTIVE, run_lab.OBTAIN_OBJECTIVE],
-                                        "obtain": {"consent_sha256": "ab" * 32, "secrets": run_lab.OBTAIN_SECRETS, "systems": [run_lab.OBTAIN_SYSTEM]}}))
-    result = run.execute(copy.deepcopy(w.call), w.verified, w.public)
-    assert result.status == "refused" and words in " ".join(result.reasons), (result.status, result.reasons)
-    assert w.asked == [] and w.net.tools == [] and w.lanes.tools == []
 
 
 @needs_opa

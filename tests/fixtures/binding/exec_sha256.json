@@ -52,7 +52,7 @@
   "scout/nmap-scripts/look": "sha256:4050c6583b528a3e23278209adceae2118f172e70cf801ee1fde3f15f5ec4ea8",
   "web/api-map/browser": "sha256:3d44d7afd735ecf7729811bbea02d09f2308d3992c75a3c0ef35208db419a0ec",
   "web/api-map/static": "sha256:a00a653084f942cba5c881fe11d53f17475b96cd6e468525350ce1ad78d6879d",
-  "web/confirm/bearer": "sha256:907af563ae7b3553722705d067b37ef0ac26d9200d824a0b0da26698aab231a0",
+  "web/confirm/bearer": "sha256:43c13b9c1163c57b041ebc6aec546d469a0e0fc9bf36e79c6b938fe902d8c14a",
   "web/ffuf/dir": "sha256:bd9a65af66f67777c5ca579b3794b420c1bc9311c1b555de5644e337cc6f3566",
   "web/ffuf/params": "sha256:f2dd0d19a7f94d3f6992cc355434e0a0e23bf86c91bf7c0fc2facfb4a64b3dc8",
   "web/graphql-cop/checks": "sha256:11a650548b238289b7163c815ae9684e291ff4da1fb016ca0775ef225895cc7b",

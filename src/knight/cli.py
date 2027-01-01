@@ -5653,8 +5653,7 @@ def _verify_ai_options(verify_cmd: argparse.ArgumentParser) -> None:
                             help="with --ai: the signed scope's briefs entry the discovery and every session take, the same on each (default: none)")
     verify_cmd.add_argument("--obtain", type=_obtain_label, metavar="LABEL",
                             help="with --ai: the signed scope's obtain label the discovery and every session ask for, with one confirm of "
-                            "the value the discovery attack sealed; the shipped confirm profile cannot run in this release, so --obtain is "
-                            "refused before any call (default: none)")
+                            "the value the discovery attack sealed; it runs by one signed plan alone, --record-plan and then --batch (default: none)")
     verify_cmd.add_argument("--approval", action="append", metavar="FILE", help="with --ai: a signed approval from knight approve --call for "
                             "one of the calls --dry-run prints, each line given its hashes by knight run --call <file> --dry-run first; give "
                             "one for each call the gate would refuse without one, the remove included")

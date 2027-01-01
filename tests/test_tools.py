@@ -314,7 +314,7 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     # signed approval for that call runs it), infra/nuclei/default-logins and infra/nuclei/file-read (with no hash until a call names its port),
     # web/param-finder/guess (the same part, with no hash until a call names its page), web/ffuf/dir, web/ffuf/params,
     # web/sqlmap/detect-risk1, detect-risk2 and detect-risk3 and
-    # web/confirm/bearer (refused by the gate while its tool is proposed) as the exploit class profiles
+    # web/confirm/bearer as the exploit class profiles
     # with a file, and docs/scope.md and
     # docs/architecture.md name capture/tshark as the one of the capture class. web/zap/active and nuclei's two are signed-only, so docs/scope.md's standing-entry example names
     # garak's harmful-content, with a placeholder for the hash knight run --dry-run prints, and no standing entry there names either; docs/architecture.md's names

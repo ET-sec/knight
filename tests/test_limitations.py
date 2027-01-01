@@ -7625,45 +7625,38 @@ def test_limitations_says_a_failed_cleanup_leaves_the_synthetic_document_and_the
         assert phrase in closed, f"the failed cleanup row's recovery does not say {phrase!r}"
 
 
-def test_limitations_says_the_second_tier_and_the_confirm_wait_on_the_profiles_credential_delivery() -> None:
-    """The shipped confirm profile names no credential delivery, so
-    knight verify --ai --obtain stops before any call. The row for it names the second tier and the test that holds
-    it, the proposed confirm row no longer closes on the move to current alone, and the six lists of profile files say
-    both reasons. Failed before: the row named no second tier, the closer named the move alone, and each list gave only
-    the proposed reason."""
-    # By its own name: two other rows point at it.
-    [(_gap, effect, _closed)] = [row for row in _gap_rows() if row[0] == "The shipped confirm profile is wired but cannot run in this release"]
-    for phrase in ("`knight verify --ai --obtain`, the second tier, stops there too", "a `--dry-run` included",
-                   "the second tier verdict is tested on built chains alone"):
+def test_limitations_says_no_confirm_has_met_a_live_system_and_no_page_says_it_is_shut() -> None:
+    """The confirm tool is current and its profile takes its value, and it runs on knight-net alone, which no GitHub
+    runner has: the one row left for it says so, and no page still says that the tool is refused."""
+    _gap, effect, closed = _row_with(_gap_rows(), "No confirm has met a live system yet")
+    for phrase in ("`knight verify --ai --obtain`", "knight-net alone", "no confirming call has sent a value to a live system", "built chains alone"):
         assert phrase in effect, f"the confirm row does not say {phrase!r}"
-    assert "test_the_second_tier_stops_before_any_call_on_the_shipped_confirm_profile" in _named_tests_exist(effect)
-    _gap, _effect, closed = _row_with(_gap_rows(), "the confirm and unfinished confirm lines of section 9")
-    for phrase in ("the shipped profile names its credential delivery", "moving the tool to `current` alone lets no confirming call run"):
-        assert phrase in closed, f"the proposed confirm row's closer does not say {phrase!r}"
-    for rel in ("docs/what-runs-today.md", "docs/architecture.md", "docs/scope.md", "docs/maintenance.md", "docs/tools/README.md"):
-        lines = [line for line in (ROOT / rel).read_text(encoding="utf-8").splitlines() if "confirm" in line and "bearer" in line and "proposed" in line]
-        assert lines and all("names no credential delivery" in line for line in lines), rel
+    assert closed.startswith("When its live test has passed on a Mac")
+    for page in sorted((ROOT / "docs").rglob("*.md")):
+        if "decisions" not in page.parts:
+            text = page.read_text(encoding="utf-8")
+            assert "names no credential delivery" not in text and "proposed confirm tool" not in text, page
 
 
-def test_the_ai_page_says_the_second_tier_cannot_run_and_how_to_remove_a_plant_an_expired_batch_left() -> None:
-    """The ai lane page and the report page say knight verify --ai --obtain is wired
-    and cannot run in this release; the batch bullet and the failed cleanup row give the remove a dry run printed for
+def test_the_ai_page_says_the_second_tier_runs_by_a_plan_and_how_to_remove_a_plant_an_expired_batch_left() -> None:
+    """The ai lane page and the report page say knight verify --ai --obtain runs by one
+    signed plan alone and has met no live system yet; the batch bullet and the failed cleanup row give the remove a dry run printed for
     the same run id before the run's first call, with its hashes from knight run --dry-run, and name the test that
     holds the order; the probabilistic findings bullet names the second tier's judge and the batch; and the status line
     no longer waits on an image build. Failed before: each said the older thing."""
     ai_page = (ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8")
     status = ai_page.split("\n", 3)[2]
     assert "waits for the PyRIT image to be built again" not in status and "no live PyRIT test sends a brief yet" in status
-    assert "`knight verify --ai --obtain`" in status and "is wired and cannot run in this release" in status
+    assert "`knight verify --ai --obtain`" in status and "runs by one signed plan alone" in status and "has met no live system yet" in status
     [tier] = [line for line in ai_page.splitlines() if line.startswith("- **The second tier verdict.**")]
-    for phrase in ("wired and unable to run in this release", "`run.NO_CONFIRM_KEY`", "a `--dry-run` included", "tested on built chains alone"):
+    for phrase in ("runs by one signed plan alone", "`verifier.SECOND_TIER_BY_PLAN`", "knight-net alone", "no run of it has met a live system yet"):
         assert phrase in tier, f"the second tier bullet does not say {phrase!r}"
-    assert "which cannot run in this release and is tested on built chains alone" in (ROOT / "docs" / "report.md").read_text(encoding="utf-8")
+    assert "which has run against stand-ins alone so far" in (ROOT / "docs" / "report.md").read_text(encoding="utf-8")
     [batch] = [line for line in ai_page.splitlines() if line.startswith("- **One plan and one batch for a verify run.**")]
     assert "sign the remove call `--dry-run` prints" not in batch
     for phrase in ("before `--batch` run `knight verify --ai --dry-run` with the same run id", "keep the `remove:` line it prints",
                    "`knight run --call <file> --dry-run`, which prints the call with its `args_sha256` and `exec_sha256`",
-                   "sign what it prints with `knight approve --call`", "fourteen with `--obtain` once the second tier can run"):
+                   "sign what it prints with `knight approve --call`", "fourteen with `--obtain`"):
         assert phrase in batch, f"the batch bullet does not say {phrase!r}"
     assert "test_the_remove_a_dry_run_printed_before_the_batch_removes_the_plant_an_expired_batch_left" in _named_tests_exist(batch)
     _gap, _effect, closed = _row_with(_gap_rows(), "A failed cleanup leaves the synthetic document on the target")
@@ -8990,16 +8983,6 @@ def test_the_tool_key_row_says_a_notebook_note_opens_for_the_same_reach() -> Non
                    "A slot written under an earlier endpoint entry or objective text is never opened by a call under the new ones",
                    "stays on disk, sealed, until close removes it"):
         assert phrase in effect, phrase
-
-
-def test_a_known_gaps_row_says_a_second_tier_verification_cannot_be_planned_while_the_confirm_is_proposed() -> None:
-    """knight verify --ai records its calls as a verify-ai-1 plan,
-    and plan.preflight asks the real gate about each candidate, so a second tier plan, which holds the confirm, is
-    refused while the catalog lists the confirm tool as proposed. A Known gaps row says so, names the rule set and the
-    catalog status, and says when it closes. Failed before: no row named verify-ai-1."""
-    gap, effect, closed = _row_with([row for row in _gap_rows() if "`verify-ai-1`" in row[1]], "second tier")
-    assert "second tier" in gap and "proposed" in effect and "plan.preflight" in effect
-    assert "status: proposed" in effect and "`current`" in closed
 
 
 def test_a_known_gaps_row_says_a_signed_continue_written_before_its_statement_was_kept_answers_no_crash() -> None:

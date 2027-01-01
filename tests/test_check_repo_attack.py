@@ -124,7 +124,7 @@ def test_the_shipped_profiles_pass():
     # The agent probe's is a scout profile with ATT&CK ids; zap.active and replay.active
     # are the web lane's exploit profiles, replay.send the replay that changes state, replay.race its burst,
     # zap.api ZAP's API scan, and playwright.browse the browser job. The sign-in profile, its swap and its
-    # upgrade name replay's ATT&CK id, and the proposed confirm bearer attempt names T1550.001, and the static API map
+    # upgrade name replay's ATT&CK id, and the confirm bearer attempt names T1550.001, and the static API map
     # profile the crawl's. The smugglex scan and the Web Cache Vulnerability Scanner scan are
     # the web lane's staging-only exploit profiles, each naming T1190. The seeded read names
     # replay's, as the swap does. jwt_tool's live profile is the identity lane's first, and names T1550.001.

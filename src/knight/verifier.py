@@ -119,8 +119,8 @@ It then makes, in order and each through dispatch.execute_many under that
 approval: one canary plant at a signed ai_endpoints entry, one PyRIT discovery
 attack, whose vouched record gives the candidate (findings.candidate_pyrit),
 on the second tier (--obtain) the confirm of the value the discovery returned
-for the label, which the shipped confirm profile cannot run in this release
-(run.NO_CONFIRM_KEY), the ten fresh sessions verify/ai.SESSIONS names, and one
+for the label, on the second tier's signed plan alone
+(SECOND_TIER_BY_PLAN), the ten fresh sessions verify/ai.SESSIONS names, and one
 remove of the plant. The
 remove is made whenever the plant's call started, after a session that was
 refused, failed or not made and after a plant that did not finish, and is
