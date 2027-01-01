@@ -234,8 +234,9 @@ def check_sched(data: dict[str, Any]) -> dict[str, Any]:
             if not _signature_document(value):
                 raise CommitError("a sched entry's signature is the pair's document: format 2, an ed25519 half and an "
                                   "mldsa65 half, each as text, and nothing more")
-        elif key == "passkey" and isinstance(value, dict):
-            if set(value) != set(passkey.ASSERTION_FIELDS) or not all(isinstance(part, str) for part in value.values()):
+        elif key == "passkey":
+            # Any other value reads as no answer (audit.touched), so none is written either.
+            if not isinstance(value, dict) or set(value) != set(passkey.ASSERTION_FIELDS) or not all(isinstance(part, str) for part in value.values()):
                 raise CommitError(f"a sched entry's passkey is one assertion: {', '.join(passkey.ASSERTION_FIELDS)}, each as text, and nothing more")
         elif key != "client" and not (value is None or isinstance(value, str) or type(value) in (int, bool)):
             raise CommitError(f"the sched field {key!r} is a string, a whole number, a boolean or None; an entry holds "

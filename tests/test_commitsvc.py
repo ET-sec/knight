@@ -249,6 +249,9 @@ def test_a_signed_continue_keeps_the_pairs_signature_document_and_a_statement_at
         "an answer with a key too few": {**data, "passkey": {"signature": "s"}},
         "an answer with a key too many": {**data, "passkey": {**data["passkey"], "also": "x"}},
         "an answer that is no text": {**data, "passkey": {**data["passkey"], "signature": 7}},
+        "an answer that is a word": {**data, "passkey": "yes"},
+        "an answer that is a number": {**data, "passkey": 7},
+        "an answer that is none": {**data, "passkey": None},
     }.items():
         try:
             commitsvc.check_sched(bad)
