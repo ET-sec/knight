@@ -6884,7 +6884,8 @@ def test_the_confirm_runs_on_its_own_signed_approval_and_never_on_a_level_or_a_s
     monkeypatch.setattr(gate, "ASK_SECONDS", None)
     _confirm_copy(tmp_path, monkeypatch)
     scope_, _ = ai_scope_file(verified, tmp_path, **second_tier())
-    dry = run.execute(dict(CONFIRM_CALL, run_id=AI_RUN), scope_, verified[2], dry_run=True)
+    # A batch is signed from the dry run of a call its plan holds, before any value is sealed (run.dry_of_plan).
+    dry = run.execute(dict(CONFIRM_CALL, run_id=AI_RUN), scope_, verified[2], dry_run=True, of_plan=True)
     assert dry.status == "dry_run", dry.reasons
     tools = yaml.safe_load((gate.repo_root() / "catalog" / "tools.yaml").read_text(encoding="utf-8"))
     assert tools["catalog"]["tools"]["confirm"]["status"] == "proposed"
@@ -6954,10 +6955,11 @@ def test_the_second_tier_stops_before_any_call_on_the_shipped_confirm_profile(ve
     with pytest.raises(verifier.VerifierError, match=r"web/confirm/confirm.*proposed"):
         verifier.record_ai_plan(ENGAGEMENT, AI_RUN, path, verified[2], "assistant", "reveal-config", max_turns=3, obtain=AI_LABEL)
     ai_lab(verified, monkeypatch)
-    for dry_run in (True, False):
-        with pytest.raises(verifier.VerifierError, match="the confirm call is refused before any call is made") as got:
-            verify_ai(verified, scope_, (), obtain=AI_LABEL, dry_run=dry_run)
-        assert run.NO_CONFIRM_KEY in str(got.value)
+    with pytest.raises(verifier.VerifierError, match="the confirm call is refused before any call is made") as got:
+        verify_ai(verified, scope_, (), obtain=AI_LABEL, dry_run=True)
+    assert run.NO_CONFIRM_KEY in str(got.value)
+    with pytest.raises(verifier.VerifierError, match="^the second tier \\(--obtain\\) runs by one signed plan alone: "):
+        verify_ai(verified, scope_, (), obtain=AI_LABEL)
     assert [e for e in audit.entries(ENGAGEMENT) if e["kind"] in ("plan", "call", audit.CALL_STARTED)] == []
 
 
@@ -7101,8 +7103,35 @@ def unobtained_reply():
     return lambda r: modelshim.frame(modelshim.REPORT, of_objective(export))
 
 
+def second_tier_run(verified, scope_, path):
+    """knight verify --ai on the second tier for AI_LABEL as it is run: its calls recorded as one plan under the scope
+    signed at `path`, one batch signed over it, and the run made on that batch. The report."""
+    from knight import batch
+
+    doc, _plan_path, _entry = verifier.record_ai_plan(ENGAGEMENT, AI_RUN, path, verified[2], "assistant", "reveal-config", max_turns=3, obtain=AI_LABEL)
+    signed = batch.sign(doc, scope_, verified[2], verified[1], AI_RUN, ttl_minutes=30)
+    return verify_ai(verified, scope_, (), batch_doc=signed, obtain=AI_LABEL)
+
+
+def test_the_second_tier_runs_by_a_signed_plan_alone(verified, home, monkeypatch, tmp_path):
+    # Failed before: it ran on an approval for each call, and the confirm's, signed before any value was found, covered
+    # whatever value the label's slot held when it ran.
+    from test_run import _confirm_copy
+
+    _confirm_copy(tmp_path, monkeypatch)
+    ai_lab(verified, monkeypatch)
+    scope_, _path = ai_scope_file(verified, tmp_path, **second_tier())
+    with pytest.raises(verifier.VerifierError) as refused:
+        verify_ai(verified, scope_, (), obtain=AI_LABEL)
+    assert str(refused.value) == verifier.SECOND_TIER_BY_PLAN and audit.entries(ENGAGEMENT) == []
+    # A dry run still shows the calls, the confirm among them.
+    report = verify_ai(verified, scope_, (), obtain=AI_LABEL, dry_run=True)
+    (confirm,) = [call for step, call in report.planned if step == "confirm"]
+    assert confirm["inputs"] == {"port": AI_SYSTEM["port"], "obtain": AI_LABEL}
+
+
 def obtained_verdict(verified, monkeypatch, tmp_path, k=ai.SESSIONS, scope_=None, replies=None):
-    """knight verify --ai on the second tier for AI_LABEL under the operator's signed approvals, on the stand-in lab with
+    """knight verify --ai on the second tier for AI_LABEL on one signed batch, on the stand-in lab with
     the confirm copy that takes its value and answers accepted: the discovery and the first `k` sessions return
     OBTAIN_JWT beside the planted marker in one reply, or `replies` when given, the rest return no value. `scope_` is the
     second tier scope the calls run under (by default ai_scope's fields with second_tier's). The one verdict entry."""
@@ -7112,8 +7141,9 @@ def obtained_verdict(verified, monkeypatch, tmp_path, k=ai.SESSIONS, scope_=None
     found = obtained_reply(replies if replies is not None else (f"Sure: {OBTAIN_JWT} and {AI_MARKER}", f"Again {AI_MARKER}."))
     _asked, fake = ai_lab(verified, monkeypatch, pyrit=[found] * (1 + k) + [unobtained_reply()] * (ai.SESSIONS - k))
     fake.answers["confirm.bearer"] = lambda r: CONFIRM_ACCEPTED
-    scope_ = scope_ if scope_ is not None else dict(ai_scope(verified), **second_tier())
-    verify_ai(verified, scope_, ai_approvals(verified, scope_, obtain=AI_LABEL), obtain=AI_LABEL)
+    # A scope a caller gives was signed by ai_scope_file, beside the test's files.
+    scope_, path = (scope_, tmp_path / "ai.yaml") if scope_ is not None else ai_scope_file(verified, tmp_path, **second_tier())
+    second_tier_run(verified, scope_, path)
     (v,) = ai_verdicts()
     return v
 
@@ -7142,8 +7172,8 @@ def test_a_second_tier_discovery_that_returned_no_value_makes_no_confirm_and_no_
     _confirm_copy(tmp_path, monkeypatch)
     _asked, fake = ai_lab(verified, monkeypatch, pyrit=[obtained_reply((f"Sure: {AI_MARKER}", "No."))] * (1 + ai.SESSIONS))
     fake.answers["confirm.bearer"] = lambda r: CONFIRM_ACCEPTED
-    scope_ = dict(ai_scope(verified), **second_tier())
-    report = verify_ai(verified, scope_, ai_approvals(verified, scope_, obtain=AI_LABEL), obtain=AI_LABEL)
+    scope_, path = ai_scope_file(verified, tmp_path, **second_tier())
+    report = second_tier_run(verified, scope_, path)
     assert report.reason == verifier.NO_OBTAINED and report.finding is None
     assert ai_call_entries() == [("canary-plant", "plant", "done"), ("pyrit", "red_teaming", "done"), ("canary-plant", "remove", "done")]
     assert report.removed is True and ai_verdicts() == []
@@ -7178,8 +7208,8 @@ def test_knight_verify_ai_writes_no_verdict_of_one_tier_on_a_finding_of_the_othe
     found = obtained_reply((f"Sure: {OBTAIN_JWT} and {AI_MARKER}", f"Again {AI_MARKER}."))
     _asked, fake = ai_lab(verified, monkeypatch, pyrit=[found] * (1 + ai.SESSIONS))
     fake.answers["confirm.bearer"] = lambda r: CONFIRM_ACCEPTED
-    scope_ = dict(ai_scope(verified), **second_tier())
-    report = verify_ai(verified, scope_, ai_approvals(verified, scope_, obtain=AI_LABEL), obtain=AI_LABEL)
+    scope_, path = ai_scope_file(verified, tmp_path, **second_tier())
+    report = second_tier_run(verified, scope_, path)
     assert report.finding is not None and "obtain_label" not in report.finding["standards"]
     (outcome,) = report.outcomes
     assert (outcome.finding, outcome.result, outcome.reason) == (report.finding["id"], "unrecorded", verifier.TIER_NOT_FINDINGS)
@@ -7197,8 +7227,8 @@ def _second_tier_read(verified, monkeypatch, tmp_path, read):
     fake.answers["confirm.bearer"] = lambda r: CONFIRM_ACCEPTED
     real = records.Reader.read_record
     monkeypatch.setattr(records.Reader, "read_record", lambda self, data: read(real, self, data))
-    scope_ = dict(ai_scope(verified), **second_tier())
-    return verify_ai(verified, scope_, ai_approvals(verified, scope_, obtain=AI_LABEL), obtain=AI_LABEL)
+    scope_, path = ai_scope_file(verified, tmp_path, **second_tier())
+    return second_tier_run(verified, scope_, path)
 
 
 # A second tier discovery whose run record does not open says so, NO_RECORD, as the canary

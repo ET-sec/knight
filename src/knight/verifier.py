@@ -1944,6 +1944,8 @@ PLANT_ID_TAG = "knight verify ai plant"
 NO_CANDIDATE = "the discovery attack's replies held no canary marker, so there is no finding for the sessions to verify"
 # The second tier's own words for it, when the discovery's records name an obtain label (ai.obtain_secret) and give no
 # finding for it, since that tier's finding needs no canary marker.
+SECOND_TIER_BY_PLAN = ("the second tier (--obtain) runs by one signed plan alone: an approval of its own cannot name a value nobody has found yet; "
+                       "record the plan with --record-plan, sign it with knight approve --plan, and give it with --batch")
 NO_OBTAINED_CANDIDATE = "the discovery attack's records give no finding for the obtain label, so there is no finding for the sessions to verify"
 NO_CONVERSATION = "the discovery attack's run record holds no one run of its attack, so there is no finding for the sessions to verify"
 NO_OBTAINED = ("the discovery attack's records name no value returned for the obtain label, so no confirm is made and there "
@@ -2018,7 +2020,8 @@ def ai_calls(engagement: str, run_id: str, verified_scope: dict[str, Any], endpo
 def _confirm_call(verified_scope: dict[str, Any], label: str, base: dict[str, Any]) -> dict[str, Any]:
     """The second tier's confirm call: the confirm tool's bearer profile at the target and port of the one obtain.systems
     entry the label's one obtain.secrets entry names, carrying the label; VerifierError when the scope names no such
-    system. The run loop holds the call to that same system (run.confirm_slots), and the gate too. The entries are
+    system. The run loop holds the call to that same system (run.confirm_slots), and the gate too, and hands it only a
+    value a call of its own plan sealed (run.confirm_seal, run.sealed_by_plan). The entries are
     read by scope.obtain_entry, as the run loop reads them."""
     _secret, system = scope.obtain_entry(verified_scope.get("obtain"), label)
     if system is None:
@@ -2266,7 +2269,7 @@ def _dry_run_all(planned: list[tuple[str, dict[str, Any]]], verified_scope: dict
     cannot be made refuses the whole branch first."""
     dried: list[tuple[str, dict[str, Any]]] = []
     for step, call in planned:
-        dry = run.execute(dict(call), verified_scope, public_key, dry_run=True)
+        dry = run.execute(dict(call), verified_scope, public_key, dry_run=True, **run.dry_of_plan(call))
         if dry.status != "dry_run":
             raise VerifierError(f"the {step} call is refused before any call is made: {'; '.join(str(r) for r in dry.reasons)}")
         dried.append((step, dry.call))
@@ -2323,6 +2326,8 @@ def verify_ai(
     every call before the plant (_gate_refusal), so a batch for another run or plan refuses the branch with no call made."""
     if batch_doc is not None and (callable(approvals) or approvals):
         raise VerifierError("give the calls' approvals as one batch or as approvals, --batch or --approval, not both")
+    if obtain is not None and batch_doc is None and not dry_run:
+        raise VerifierError(SECOND_TIER_BY_PLAN)
     if audit.halted(engagement):
         raise VerifierError(f"engagement {engagement!r} is halted; resume it before verifying")
     # The chain read whole and verified, as refusal reads it; an engagement no call has written to yet has none, and

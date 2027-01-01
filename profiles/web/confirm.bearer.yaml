@@ -30,6 +30,14 @@
 #   args_sha256 binds them. This is the one profile outside the ai lane that
 #   may take an obtain_ref input. The tool refuses a run that names no label.
 #
+# - which value is sent is --seal, {confirm.seal}: the SHA-256 of the
+#   audit chain's entry that sealed the value the label's slot holds, which
+#   says nothing of the value. The harness reads it from the chain, in the dry
+#   run an approval is signed from and again at the run, so once another find
+#   replaces the value the approval no longer fits. A call of a plan is signed
+#   before its value is found, so --seal says of-plan there, and the run loop
+#   hands it only a value a call of that same plan sealed. No input reaches it.
+#
 # The value never reaches an argument, an environment variable or a file.
 # The tool reads it as one frame on its standard input, copies it once into
 # the one request and zeroes both buffers. The run loop opens the label's
@@ -74,7 +82,7 @@ inputs:
 argv_by_profile:
   bearer: [confirm, bearer, --host, "{resolved_ip}", --scheme, "{confirm.scheme}", --host-header, "{confirm.host_header}", --port, "{inputs.port}", --path, "{confirm.path}"]
 argv_when_set:
-  obtain: [--label, "{inputs.obtain}", --form, "{ai.obtain_form}"]
+  obtain: [--label, "{inputs.obtain}", --form, "{ai.obtain_form}", --seal, "{confirm.seal}"]
 forbidden_flags: [--value, --token]
 capabilities: []
 # The tool's one JSON line, read by confirm_v1 into the confirms field: an op, a result word, a status code for other,

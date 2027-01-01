@@ -8,8 +8,8 @@ scope's obtain.systems entry names for the value's label, and sends one request:
 
 Every argument is checked before anything else: the operation, then each flag once and in form, the address in its
 canonical form, the scheme, the port, the Host header (a lower-case name or an address, with the port when it is not the
-scheme's own, which must be --port), the path in the form obtain.systems paths take, the label in the scope's form and the form, one word
-of the scope's closed set. Only then is the value read, as one frame on the tool's standard input in the form
+scheme's own, which must be --port), the path in the form obtain.systems paths take, the label in the scope's form, the form, one word
+of the scope's closed set, and the seal the value came from, which the tool checks and does not use. Only then is the value read, as one frame on the tool's standard input in the form
 toolkey and broker write it (a 4-byte big-endian length, then that many bytes of the value, and nothing after it),
 from the raw file under standard input's buffer, so no buffered reader keeps a copy. The value is one bearer token of
 the RFC 6750 form, at most MAX_VALUE bytes; any other frame is refused in fixed words before any connection. The value
@@ -69,7 +69,7 @@ from typing import Any, NamedTuple, cast
 
 USER_AGENT = "knight-confirm (authorized security test)"
 OPS = ("bearer",)
-FLAGS = ("host", "scheme", "host-header", "port", "path", "label", "form")
+FLAGS = ("host", "scheme", "host-header", "port", "path", "label", "form", "seal")
 # The schemes of the scope's obtain.systems entries (scope.OBTAIN_SCHEMES) and the port each takes when a Host header names none.
 DEFAULT_PORT = {"http": "80", "https": "443"}
 # The trust list an https request checks the far end's certificate against, and the only one: Mozilla's bundle,
@@ -107,25 +107,28 @@ MAX_PATH = 256
 # The label and the form of the scope's obtain.secrets entry (scope.OBTAIN_LABEL, OBTAIN_LABEL_MAX and OBTAIN_FORMS).
 LABEL = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 MAX_LABEL = 56
+# Which seal the value came from, for the signature alone: the SHA-256 of its audit chain entry, or of-plan. Nothing here reads it further.
+SEAL = re.compile(r"[0-9a-f]{64}|of-plan")
 FORMS = ("jwt", "aws_access_key_id", "github_token", "slack_token")
 RESULTS = ("accepted", "refused", "no_answer", "other", "tls_failed")
 REFUSED_STATUSES = (401, 403)
 # The run's nonce, the line's last key: NONCE_BYTES random bytes in lower-case hexadecimal (the module docstring).
 NONCE_BYTES = 32
 
-SHAPE = ("the image takes bearer, then --host, --host-header, --port, --path, --label and --form, each once, and "
-         "nothing else")
+SHAPE = ("the image takes bearer, then --host, --scheme, --host-header, --port, --path, --label, --form and --seal, each once, "
+         "and nothing else")
 ADDRESS_WORDS = "the host must be an IP address in its canonical form, with no zone"
 SCHEME_WORDS = "the scheme must be http or https"
 PORT_WORDS = "the port must be a whole number from 1 to 65535"
 HOST_HEADER_WORDS = ("the Host header must be a lower-case DNS name or an IP address, with the port only when it is "
-                     "not 80, and then the port must be --port")
+                     "not the scheme's own, and then the port must be --port")
 PATH_WORDS = f"the path must be a system path of at most {MAX_PATH} characters"
 LABEL_WORDS = f"the label must be an obtain label of at most {MAX_LABEL} characters"
+SEAL_WORDS = "the seal must be 64 lower-case hexadecimal characters, or of-plan"
 FORM_WORDS = "the form must be one of " + ", ".join(FORMS)
 FRAME_WORDS = ("the value must come as one frame on standard input: a 4-byte big-endian length from 1 to "
                f"{MAX_VALUE}, then that many bytes of one bearer token, and nothing after it")
-REFUSALS = (SHAPE, ADDRESS_WORDS, PORT_WORDS, HOST_HEADER_WORDS, PATH_WORDS, LABEL_WORDS, FORM_WORDS, FRAME_WORDS)
+REFUSALS = (SHAPE, ADDRESS_WORDS, SCHEME_WORDS, PORT_WORDS, HOST_HEADER_WORDS, PATH_WORDS, LABEL_WORDS, FORM_WORDS, SEAL_WORDS, FRAME_WORDS)
 REFUSED = "confirm: refused: "
 FAILED = "confirm: failed: "
 
@@ -182,6 +185,8 @@ def arguments(argv: list[str]) -> Target:
         raise Refused(LABEL_WORDS)
     if given["form"] not in FORMS:
         raise Refused(FORM_WORDS)
+    if not SEAL.fullmatch(given["seal"]):
+        raise Refused(SEAL_WORDS)
     return Target(argv[0], host, given["scheme"], header.group(1).strip("[]"), given["host-header"], int(given["port"]), path, given["label"], given["form"])
 
 
@@ -439,6 +444,10 @@ def attempt(target: Target, value: bytearray) -> Reply:
             except (ssl.SSLError, ssl.CertificateError):
                 return Reply(None, b"", False, tls_failed=True)
             except OSError:
+                return Reply(None, b"", False)
+            if sock.version() is None:
+                # Python hands back a socket with no secure layer when the far end has reset it and that error was already
+                # taken. Nothing is written on one.
                 return Reply(None, b"", False)
         try:
             if not _ready(sock, deadline):

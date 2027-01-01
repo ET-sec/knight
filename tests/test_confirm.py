@@ -41,6 +41,8 @@ FOLDER = ROOT / "containers/confirm"
 NAME = "billing.lab.test"
 PATH = "/v1/account"
 LABEL = "billing-api-key"
+# The audit chain entry that sealed the value, by its SHA-256, as the harness names it.
+SEAL = "5e" * 32
 # A synthetic value of the bearer form, in the shape of a JSON Web Token (JWT): three parts of base64url joined by dots.
 VALUE = b"eyJ" + b"A" * 24 + b"." + b"eyJ" + b"B" * 24 + b"." + b"C" * 32
 BEARER = re.compile(rb"\r\nAuthorization: Bearer ([^\r\n]*)\r\n")
@@ -204,7 +206,7 @@ def held(mod, monkeypatch) -> list[bytearray]:
 
 def args(at: int, /, **given: str) -> list[str]:
     values = {"host": "127.0.0.1", "scheme": "http", "host-header": f"{NAME}:{at}", "port": str(at), "path": PATH, "label": LABEL,
-              "form": "jwt", **given}
+              "form": "jwt", "seal": SEAL, **given}
     return ["bearer", *[part for flag, value in values.items() for part in (f"--{flag}", value)]]
 
 
@@ -676,6 +678,23 @@ def test_a_far_end_that_refuses_after_the_handshake_is_no_answer_since_the_value
     assert (code, err) == (0, "") and one_line(out)["result"] == "no_answer" and s.requests == []
 
 
+def test_a_socket_that_comes_back_with_no_secure_layer_sends_nothing(mod, authority, standin, capsys, monkeypatch):
+    # Python gives one back when the far end has reset the connection and that error was already taken. Failed before: the
+    # request would have been written on it in the clear.
+    import ssl
+
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+
+    class Bare(socket.socket):
+        def version(self) -> None:
+            return None
+
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", lambda self, sock, **given: Bare(fileno=sock.detach()))
+    s = standin(lambda raw: http("200 OK"))
+    code, out, err, _ = run(mod, capsys, monkeypatch, args(s.port, scheme="https"))
+    assert (code, err) == (0, "") and one_line(out)["result"] == "no_answer" and VALUE not in b"".join(s.requests)
+
+
 def test_a_far_end_that_closes_in_the_handshake_or_keeps_silent_is_no_answer(mod, authority, capsys, monkeypatch):
     monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
     monkeypatch.setattr(mod, "SOCKET_SECONDS", 1)
@@ -706,6 +725,14 @@ def test_the_https_context_trusts_the_bundle_alone_with_the_checks_on(mod, autho
     context = mod.tls_context()
     assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname is True
     assert context.minimum_version >= ssl.TLSVersion.TLSv1_2 and len(context.get_ca_certs()) == 1
+
+
+def test_the_tool_takes_a_seal_in_its_two_forms_alone(mod):
+    for seal in (SEAL, "of-plan"):
+        mod.arguments(args(8080, seal=seal))
+    for seal in ("none", "", SEAL.upper(), SEAL[:-1], SEAL + "0", "of-plan ", "this"):
+        with pytest.raises(mod.Refused, match="^" + re.escape(mod.SEAL_WORDS) + "$"):
+            mod.arguments(args(8080, seal=seal))
 
 
 def test_the_host_header_names_the_port_only_when_it_is_not_the_schemes_own(mod):
@@ -896,7 +923,7 @@ def test_an_output_past_the_input_cap_is_refused_before_it_is_read(monkeypatch):
 # --- the profile and the catalog ---------------------------------------------------------------------------------
 
 SLOTS = {"resolved_ip": "192.0.2.10", "confirm.scheme": "http", "confirm.host_header": "billing.lab.test:8080", "confirm.path": PATH,
-         "ai.obtain_form": "jwt"}
+         "ai.obtain_form": "jwt", "confirm.seal": SEAL}
 
 
 def test_the_catalog_names_the_code_folder_and_plans_no_profile_and_the_gate_still_refuses_the_tool():
@@ -915,10 +942,12 @@ def test_the_bearer_profile_loads_and_its_command_line_binds_the_label_and_form_
     call = {"port": 8080, "obtain": LABEL}
     argv = prof.argv(call, SLOTS)
     assert argv == ["confirm", "bearer", "--host", "192.0.2.10", "--scheme", "http", "--host-header", "billing.lab.test:8080", "--port", "8080",
-                    "--path", PATH, "--label", LABEL, "--form", "jwt"]
+                    "--path", PATH, "--label", LABEL, "--form", "jwt", "--seal", SEAL]
     # Another label or another form is another argument hash; no argument can carry a value.
     other = prof.argv({**call, "obtain": "deploy-key"}, SLOTS)
     assert profile.args_sha256(argv) != profile.args_sha256(other)
+    # So is another seal: a signature for one find never covers the next one under the same label.
+    assert profile.args_sha256(argv) != profile.args_sha256(prof.argv(call, {**SLOTS, "confirm.seal": "6f" * 32}))
     assert not any(VALUE.decode() in arg for arg in argv)
     # So is another scheme: a signature for https never covers a run that sends the value readable, nor the other way.
     assert profile.args_sha256(argv) != profile.args_sha256(prof.argv(call, {**SLOTS, "confirm.scheme": "https"}))
@@ -958,9 +987,22 @@ def test_a_confirm_profile_names_its_label_and_only_it_passes_the_confirm_slots(
     data.pop("argv_when_set")
     with pytest.raises(profile.ProfileError, match=r"^a confirm profile is a web lane profile with an obtain_ref input, the label it confirms$"):
         profile.validate(data, "web", "confirm")
-    for slot in ("{confirm.scheme}", "{confirm.path}", "{confirm.host_header}"):
+    for slot in ("{confirm.scheme}", "{confirm.path}", "{confirm.host_header}", "{confirm.seal}"):
         data = _replay()
         for argv in data["argv_by_profile"].values():
             argv.extend(["--extra", slot])
-        with pytest.raises(profile.ProfileError, match=r"^slots \{confirm\.scheme\}, \{confirm\.path\} and \{confirm\.host_header\} are filled only for the confirm tool's web profile$"):
+        with pytest.raises(profile.ProfileError, match=r"^slots \{confirm\.scheme\}, \{confirm\.path\}, \{confirm\.host_header\} and \{confirm\.seal\} are filled only for the confirm tool's web profile$"):
             profile.validate(data, "web", "replay")
+
+
+@pytest.mark.parametrize("change", ["no seal argument", "the seal in the mode's own arguments"])
+def test_a_confirm_profile_whose_command_line_would_not_say_which_value_it_sends_is_refused(change):
+    # Failed before: such a profile loaded, and an approval of its call would have covered whatever value the slot held.
+    data = _confirm()
+    bound = ["--seal", "{confirm.seal}"]
+    data["argv_when_set"]["obtain"] = [arg for arg in data["argv_when_set"]["obtain"] if arg not in bound]
+    if change == "the seal in the mode's own arguments":
+        data["argv_by_profile"]["bearer"] += bound
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.validate(data, "web", "confirm")
+    assert str(refused.value) == profile.CONFIRM_UNBOUND

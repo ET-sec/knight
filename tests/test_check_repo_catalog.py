@@ -2192,22 +2192,17 @@ def test_only_the_one_confirm_profile_may_take_an_obtain_slot_on_standard_input(
                                   "profile alone"]
 
 
-# Every confirm is refused today (run.NO_CONFIRM_KEY), since
-# the shipped confirm profile names no credential_delivery. Once one does, a confirm sends whatever value is live in
-# the label's slot at its commit, and its command line holds the label and the form alone, so args_sha256 and the
-# approval bind no seal and no value. This tripwire goes red the day a shipped profile that takes an obtained value (an
-# obtain_ref input) names credential_delivery while the obtain input's own argv_when_set entry, the one entry a call
-# that names a label sets (profile._validate_obtain_ref), passes no whole slot whose name holds key_id or sha256.
-# It holds the name of a slot in that one entry, and no more: it does not know what fills
-# the slot, whether that is before args_sha256 is taken, or whether it equals the key id the commit spends
-# (toolkey.spend_obtained). Those have to be asked when the change that turns the confirm on is made. A known-gaps.md row
-# says so.
-_BINDS_THE_VALUE = re.compile(r"^\{[a-z_.]*(?:key_id|sha256)[a-z_.]*\}$")
+# A confirm sends the value its label's slot holds at its commit, so a command line that held the label and the form alone
+# would leave args_sha256 and the approval with no word of which value goes out. This tripwire goes red the day a shipped
+# profile that takes an obtained value (an obtain_ref input) names credential_delivery while the obtain input's own
+# argv_when_set entry, the one entry a call that names a label sets (profile._validate_obtain_ref), does not pass
+# {confirm.seal}, the one slot that names the value (profile.CONFIRM_SEAL_SLOT). It holds that the slot is there, and no
+# more. What fills it, that it is filled before args_sha256 is taken, and that the commit spends that value alone are held
+# in tests/test_run.py (test_an_approval_signed_for_one_find_does_not_cover_the_find_that_replaces_it and the tests after it).
+_BINDS_THE_VALUE = re.compile(r"^\{confirm\.seal\}$")
 _TRIPWIRE_WORDS = (
-    "a profile that takes an obtained value names credential_delivery, but its obtain input's own argument list passes "
-    "no slot whose name holds key_id or sha256, so an approval would not bind which value it sends. "
-    "A slot of that name is not enough on its own: it must be filled before args_sha256 is taken, with the key id "
-    "the commit spends (toolkey.spend_obtained) or that value's SHA-256")
+    "a profile that takes an obtained value names credential_delivery, but its obtain input's own argument list does not pass "
+    "{confirm.seal}, so an approval would not bind which value it sends")
 
 
 def _unbound_value_senders(profiles):
@@ -2234,33 +2229,30 @@ def test_no_shipped_profile_sends_an_obtained_value_its_approval_does_not_bind()
     assert _unbound_value_senders(shipped) == [], _TRIPWIRE_WORDS
 
 
-def test_the_tripwire_goes_red_on_the_confirm_profile_turned_on_and_green_on_one_that_loads_with_a_slot_in_its_obtain_entry():
+def test_the_tripwire_goes_red_on_a_confirm_profile_that_binds_no_value_and_green_on_the_shipped_one_turned_on():
     from knight import profile
 
     rel = "profiles/web/confirm.bearer.yaml"
     confirm = yaml.safe_load((REPO / rel).read_text(encoding="utf-8"))
+    seal = ["--seal", "{confirm.seal}"]
+    assert confirm["argv_when_set"]["obtain"][-2:] == seal
+    # Green: the shipped profile turned on, which loads.
     on = {**confirm, "credential_delivery": "stdin", "reads_key_once": True}
-    # Today: no delivery, so nothing is sent.
-    assert _unbound_value_senders({rel: confirm}) == []
-    # Turned on as it ships, whatever the delivery: red. The turned on profile loads, so the red case is a real one.
     profile.validate(on, "web", "confirm")
+    assert _unbound_value_senders({rel: on}) == []
+    # Without its seal: red, whatever the delivery, and the loader refuses it too.
+    loose = {**on, "argv_when_set": {"obtain": confirm["argv_when_set"]["obtain"][:-2]}}
     for delivery in ("stdin", "broker", None):
-        assert _unbound_value_senders({rel: {**confirm, "credential_delivery": delivery}}) == [rel], delivery
+        assert _unbound_value_senders({rel: {**loose, "credential_delivery": delivery}}) == [rel], delivery
+    with pytest.raises(profile.ProfileError, match="^" + re.escape(profile.CONFIRM_UNBOUND) + "$"):
+        profile.validate(loose, "web", "confirm")
+    # With no delivery nothing is sent, so the tripwire says nothing.
+    assert _unbound_value_senders({rel: {k: v for k, v in loose.items() if k != "credential_delivery"}}) == []
     # A slot of the name in a template the call does not set for the value, the mode's own template or another input's
     # entry, binds nothing the obtain input sends: red.
-    elsewhere = {**on, "argv_by_profile": {"bearer": [*confirm["argv_by_profile"]["bearer"], "--key-id", "{inputs.seal_key_id}"]},
-                 "inputs": {**confirm["inputs"], "seal_key_id": {"type": "enum", "values": ["k"], "default": "k"}}}
-    profile.validate(elsewhere, "web", "confirm")
-    assert _unbound_value_senders({rel: elsewhere}) == [rel]
-    other_entry = {**on, "inputs": {**confirm["inputs"], "op2": {"type": "enum", "values": ["x"]}},
-                   "argv_when_set": {**confirm["argv_when_set"], "op2": ["--op2", "{inputs.op2}", "{obtain.key_id}"]}}
-    assert _unbound_value_senders({rel: other_entry}) == [rel]
-    # Green: a profile that loads, whose obtain input's own entry passes a slot of the name. It shows the tripwire holds
-    # the name in that entry, which is all it holds: this input's value is the caller's, not the seal's.
-    bound = {**elsewhere, "argv_by_profile": confirm["argv_by_profile"],
-             "argv_when_set": {"obtain": [*confirm["argv_when_set"]["obtain"], "--key-id", "{inputs.seal_key_id}"]}}
-    profile.validate(bound, "web", "confirm")
-    assert _unbound_value_senders({rel: bound}) == []
+    elsewhere = {**loose, "argv_by_profile": {"bearer": [*confirm["argv_by_profile"]["bearer"], *seal]}}
+    other_entry = {**loose, "argv_when_set": {**loose["argv_when_set"], "op2": ["--op2", "{inputs.op2}", "{confirm.seal}"]}}
+    assert _unbound_value_senders({rel: elsewhere}) == _unbound_value_senders({rel: other_entry}) == [rel]
     # A delivering profile that takes no obtained value is no confirm, and the token table's tools stay green.
     plain = {k: v for k, v in on.items() if k != "argv_when_set"}
     plain = {**plain, "inputs": {k: v for k, v in confirm["inputs"].items() if k != "obtain"}}

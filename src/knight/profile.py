@@ -198,7 +198,12 @@ KNOWN_SLOTS |= {OBTAIN_FORM_SLOT}
 # Only the harness fills them, never the call, and only for the confirm tool's web profile (_validate_confirm), the
 # one profile outside the ai lane that takes an obtain_ref input.
 CONFIRM_TOOL = "confirm"
-CONFIRM_SLOTS = frozenset({"confirm.scheme", "confirm.path", "confirm.host_header"})
+CONFIRM_SLOTS = frozenset({"confirm.scheme", "confirm.path", "confirm.host_header", "confirm.seal"})
+# The slot that says which sealed value a confirm call sends (run.confirm_seal): the hash of the audit chain's entry that
+# sealed it, or for a call of a plan, which is signed before its value is found, this word. The harness alone fills it, and
+# no input of a call reaches it.
+CONFIRM_SEAL_SLOT = "confirm.seal"
+SEAL_OF_PLAN = "of-plan"
 KNOWN_SLOTS |= CONFIRM_SLOTS
 # The emulate lane's slots: the Atomic test an atomic_ref input names, and the base64
 # body of the host's ssh-ed25519 public key, from the signed scope's emulation_hosts entry the call's target names, the
@@ -2307,18 +2312,26 @@ def _validate_obtain_ref(data: dict[str, Any], lane: str) -> None:
             raise ProfileError(f"obtain_ref input {name} reaches the command line through its own argv_when_set entry alone")
 
 
+CONFIRM_UNBOUND = ("a confirm profile passes {confirm.seal} with the label in its obtain input's own arguments, so a signature says which "
+                   "value the call sends")
+
+
 def _validate_confirm(data: dict[str, Any], lane: str) -> None:
     """The confirm tool's own rules: a confirm profile is a web lane profile that names the label it confirms by an
-    obtain_ref input, and only such a profile passes a CONFIRM_SLOTS slot, which the harness fills from the signed
-    scope's obtain.systems entry of that label. A web profile of any other tool that takes an obtain_ref input is
+    obtain_ref input and the sealed value it sends by CONFIRM_SEAL_SLOT, and only such a profile passes a CONFIRM_SLOTS
+    slot, which the harness fills from the signed scope's obtain.systems entry of that label and from the audit chain. A web profile of any other tool that takes an obtain_ref input is
     refused by _validate_obtain_ref. The refusals are fixed words."""
     confirm = data.get("tool") == CONFIRM_TOOL
     if confirm and (lane != "web" or not any(spec["type"] == "obtain_ref" for spec in data["inputs"].values())):
         raise ProfileError("a confirm profile is a web lane profile with an obtain_ref input, the label it confirms")
     when = data["argv_when_set"] if isinstance(data.get("argv_when_set"), dict) else {}
+    if confirm:
+        named = [name for name, spec in data["inputs"].items() if spec["type"] == "obtain_ref"]
+        if any(not isinstance(when.get(name), list) or "{" + CONFIRM_SEAL_SLOT + "}" not in when[name] for name in named):
+            raise ProfileError(CONFIRM_UNBOUND)
     templates = [*data["argv_by_profile"].values(), data.get("resolve_argv"), *when.values()]
     if not confirm and any(isinstance(argv, list) and "{" + slot + "}" in argv for argv in templates for slot in sorted(CONFIRM_SLOTS)):
-        raise ProfileError("slots {confirm.scheme}, {confirm.path} and {confirm.host_header} are filled only for the confirm tool's web profile")
+        raise ProfileError("slots {confirm.scheme}, {confirm.path}, {confirm.host_header} and {confirm.seal} are filled only for the confirm tool's web profile")
 
 
 def _validate_setting_tables(data: dict[str, Any]) -> None:

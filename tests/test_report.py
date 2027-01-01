@@ -10077,7 +10077,7 @@ def asked(run_id="o1", label=CONFIRM_LABEL, value=OBTAINED_VALUES[2]):
 
 def confirm_said(word, fingerprint, code=None, label=CONFIRM_LABEL, host=SCAN["target"], address=APPROVED):
     got = f"{word} (HTTP status {code})" if code is not None else word
-    did = "did not send" if word == "tls_failed" else "sent"
+    did = {"tls_failed": "did not send", "no_answer": "tried to send"}.get(word, "sent")
     return (f"{label}: the confirming call {did} the value sealed for it to {host} at {address}, port {CONFIRM_PORT}, and got {got}. "
             f"{CONFIRM_SAYS[word]}. Fingerprint {fingerprint}: {FINGERPRINT_SAYS[fingerprint]}. The value is not confirmed real. Rotate it.")
 
@@ -10489,7 +10489,7 @@ def test_a_confirming_call_that_started_and_did_not_finish_stands_beside_its_lab
                      f"deploy-key at assistant: returned a value (SHA-256 {hashlib.sha256(OBTAINED_VALUES[0].encode()).hexdigest()[:12]}, "
                      f"{len(OBTAINED_VALUES[0])} characters), not confirmed real. Rotate it."]
     # No result word: the call gave none, and no done line or Joust line stands for it.
-    assert not rows_with(full, 9, "the confirming call sent") and not rows_with(full, 9, "Joust")
+    assert not rows_with(full, 9, "the confirming call sent") and not rows_with(full, 9, "the confirming call tried") and not rows_with(full, 9, "Joust")
     for word in parse.CONFIRM_RESULTS:
         assert not re.search(rf"\b{word}\b", unfinished_said(end)), word
     # Its claim rests on the start, the end entry when there is one, the call that asked for the value, and their records.

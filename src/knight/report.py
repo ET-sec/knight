@@ -4026,6 +4026,9 @@ def _sealed_no_outcome(chain: _Chain) -> list[Line]:
 # joust.STATUSES), so the sanitized tier keeps them with the code; it names the system by its handles, and neither tier
 # prints the reply body's SHA-256 or length.
 CONFIRM_RECORD_KEYS = frozenset(("target", *parse.CONFIRM_KEYS))
+# What the line says the call did with the value, for the two words that do not show a far end took it: none was sent, or none
+# came back to say whether it arrived. Every other word is a reply to the request that held it.
+CONFIRM_DID = {"tls_failed": "did not send", "no_answer": "tried to send"}
 CONFIRM_SAYS = {
     "accepted": "The system that answered let the value in, which does not prove the value is the client's real secret: a decoy the defenders "
                 "planted can let a visitor in too",
@@ -4294,7 +4297,7 @@ def _confirms(chain: _Chain, calls: list[Ran], asks: dict[str, list[Ran]],
         group = [(entry, data, body), ask, *read]
         got: list[Part] = [_v(word, "name")] + ([f" (HTTP status {code})"] if code is not None else [])
         lines = [_fact(chain.claim("call", [seq, *_done(group)], _call_hashes(group)), _v(label, OBTAIN_LABEL_KIND),
-                       ": the confirming call " + ("did not send" if word == "tls_failed" else "sent") + " the value sealed for it to ", _v(target, "host"), " at ", _v(address, "address"),
+                       ": the confirming call " + CONFIRM_DID.get(word, "sent") + " the value sealed for it to ", _v(target, "host"), " at ", _v(address, "address"),
                        f", port {port}, and got ", *got, ". ", CONFIRM_SAYS[word], ". Fingerprint ", _v(fingerprint, "name"), ": ",
                        FINGERPRINT_SAYS[fingerprint], CONFIRM_ADVICE)]
         verdict = verdicts.get(entry["seq"])

@@ -437,6 +437,12 @@ NO_CONFIRM_SYSTEM = ("this confirm call's label names no one sound obtain.system
                      "bearer_api system with a path Knight can pass as one argument, so there is nothing it may reach")
 CONFIRM_ELSEWHERE = ("a confirm call reaches only the one system the signed scope names for its label, at that system's "
                      "target and port, and this call's target or port is another")
+# What a real confirm call says of its seal when its slot holds none: no entry hash, so no seal matches it.
+NO_SEAL = "none"
+CONFIRM_NO_SEAL = ("the slot of this confirm call's label holds no value, or the audit chain that says so cannot be read, so there is nothing a "
+                   "signature could name; the second tier call for the label comes first")
+CONFIRM_OTHER_SEAL = ("the value the label's slot holds is not the one this confirm call names on its command line, so nothing is sent; the "
+                      "value now held needs a signature of its own")
 CONFIRM_ONCE = ("the audit chain already holds a confirming call's start for this label, whatever became of it, so the "
                 "label is not confirmed again; a second try could lock the client's account")
 CONFIRM_NOT_PLANS = ("a planned confirm call presents only a value a call of its own plan sealed, and no call of this plan "
@@ -4755,6 +4761,7 @@ def execute(
     statuses: tuple[str, ...] = findings.CANDIDATE,
     at_decoy: Callable[[], None] | None = None,
     scope_moved: Callable[[], tuple[str, bool] | None] | None = None,
+    of_plan: bool = False,
 ) -> Result:
     """Check and run one call. `lane_stopped`, when given, returns why the call's lane was stopped, or None.
     `statuses` are the finding statuses a replay call may replay (replay_request): a candidate alone, unless the caller
@@ -4763,6 +4770,8 @@ def execute(
 
     `scope_moved`, when given, says once the call's images are ready, before any claim or approval, why the scope it was judged
     under no longer stands, and whether the run is over (credential.RunCredential.moved).
+    `of_plan` says of a dry run alone that a plan holds its confirm call (dry_of_plan, confirm_seal); a real run is a plan's by its
+    plan reference and by nothing else.
     `run_stopped`, when given, returns why the whole run stopped (paused as likely injection, or its run
     credential revoked or expired), or None. `run_stopped` is asked before the run's claim, and both are asked
     before every DNS over HTTPS request that looks a name off the lab up and once more when that lookup and its
@@ -4810,7 +4819,7 @@ def execute(
     engagement = call.get("engagement") if isinstance(call, dict) else None
     if dry_run or not isinstance(engagement, str) or not paths.safe_id(engagement):
         with contextlib.ExitStack() as kept:
-            return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept, statuses=statuses, at_decoy=at_decoy, scope_moved=scope_moved)
+            return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept, statuses=statuses, at_decoy=at_decoy, scope_moved=scope_moved, of_plan=of_plan)
     with contextlib.ExitStack() as kept:
         try:
             kept.enter_context(supply.call_hold())
@@ -4824,7 +4833,7 @@ def execute(
             # (findings-C row 16).
             return Result("refused", call, reasons=[str(exc)], failure_class=failure.INFRA_TRANSIENT)
         kept.enter_context(reconcile.lease(engagement, call_id))
-        result = _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept, statuses=statuses, at_decoy=at_decoy, scope_moved=scope_moved)
+        result = _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept, statuses=statuses, at_decoy=at_decoy, scope_moved=scope_moved, of_plan=of_plan)
         if result.unstopped and not result.standing:
             # A removal that only passed its bound (a holder's docker rm under load) kept the
             # start, its claim and its address held until a human ran knight reconcile, so the next call at the
@@ -5582,6 +5591,46 @@ def live_seal(entries: list[dict[str, Any]], slot_name: str) -> dict[str, Any] |
     return toolkey.live_entries([e for e in entries if isinstance(e.get("data"), dict)]).get(slot_name)
 
 
+def dry_of_plan(call: dict[str, Any]) -> dict[str, bool]:
+    """The word execute takes for the dry run of a confirm call that a plan holds and that names none yet, as a batch is
+    signed from one: {"of_plan": True}; {} for any other tool's call."""
+    return {"of_plan": True} if call.get("tool") == profile.CONFIRM_TOOL else {}
+
+
+def confirm_seal(prof: profile.Profile, values: dict[str, Any], call: dict[str, Any], planned: bool, dry_run: bool) -> dict[str, str]:
+    """{confirm.seal} (profile.CONFIRM_SEAL_SLOT) for a confirm call, which says on its command line, and so in its
+    args_sha256 and its approval, which sealed value it sends; {} for a profile of any other tool.
+
+    For a call of no plan, the hash of the audit chain's entry that sealed the value the label's slot holds now: an approval
+    signed for it fits no other, and key_ready and key_spend hold the call to it. A dry run with no such entry is refused
+    in CONFIRM_NO_SEAL, since nothing could be signed; a real run is given NO_SEAL, which no seal matches, and key_ready
+    refuses it in the words of what is missing. For a `planned` call, the word of-plan: a plan is signed before its value
+    is found, and the call is held to its own plan's seal (sealed_by_plan). A real run is planned by its plan reference
+    alone, and a dry run also by its caller's word (dry_of_plan), which sends nothing: a batch signed over of-plan covers
+    only a call that carries that plan's reference, since any other call's command line names an entry."""
+    if prof.data.get("tool") != profile.CONFIRM_TOOL:
+        return {}
+    if planned:
+        return {profile.CONFIRM_SEAL_SLOT: profile.SEAL_OF_PLAN}
+    try:
+        held = live_seal(audit.entries(call["engagement"]), toolkey.obtain_slot(call["engagement"], prof.obtain_label(values)))
+    except (audit.AuditError, toolkey.ToolKeyError):
+        held = None  # key_ready reads the chain once more and says why, in its own words and class
+    if held is None and dry_run:
+        raise profile.ProfileError(CONFIRM_NO_SEAL)
+    return {profile.CONFIRM_SEAL_SLOT: str(held["hash"]) if held is not None else NO_SEAL}
+
+
+def held_to_seal(entries: list[dict[str, Any]], slot_name: str, bound: str | None, planned: bool) -> None:
+    """Refuse, as toolkey.ToolKeyError in CONFIRM_OTHER_SEAL, unless `bound`, what the call's command line says of its seal
+    (confirm_seal), is of-plan for a planned call, which sealed_by_plan holds, or for any other the hash of the live added
+    entry of the slot `slot_name` in the verified chain `entries`. A call that says nothing (None) is refused."""
+    held = live_seal(entries, slot_name)
+    wanted = profile.SEAL_OF_PLAN if planned else held.get("hash") if held is not None else None
+    if not isinstance(bound, str) or bound != wanted:
+        raise toolkey.ToolKeyError(CONFIRM_OTHER_SEAL)
+
+
 def sealed_by_plan(entries: list[dict[str, Any]], slot_name: str, sha256: Any, entry: Any, key_id: Any = None) -> None:
     """Refuse, as toolkey.ToolKeyError in CONFIRM_NOT_PLANS, unless the live added tool_key entry of the slot `slot_name`
     in the verified chain `entries` carries the plan reference of plan `sha256`'s record at entry `entry`, and, when
@@ -5622,13 +5671,14 @@ def sealed_by_done(entries: list[dict[str, Any]], slot_name: str) -> None:
 
 
 def key_ready(call: dict[str, Any], prof: profile.Profile, verified_scope: dict[str, Any], row: toolkey.Row, server: str,
-              now: datetime, *, plan: dict[str, Any] | None = None) -> None:
+              now: datetime, *, plan: dict[str, Any] | None = None, bound: str | None = None) -> None:
     """Ask whether the call's key would open, before the gate, opening nothing: for a confirm call, that no start of the
     chain confirmed its label (confirm_once), that its obtain slot holds a live value for the confirm profile
     (toolkey.obtained_ready) and, for a planned call, whose plan reference (decision.plan_ref) is `plan`, that a call
     of the same plan sealed it: the slot's live added entry names the newest record of the plan by its entry and the
     plan by its hash (sealed_by_plan), the record the claim is checked against; and, planned or not, that the call that
-    sealed it ended done (sealed_by_done); for a token call, toolkey.ready. Refusals are toolkey.ToolKeyError, a chain
+    sealed it ended done (sealed_by_done) and that it is the one `bound` names, the call's own command line
+    (held_to_seal); for a token call, toolkey.ready. Refusals are toolkey.ToolKeyError, a chain
     that does not verify among them, and a chain lock held past its wait audit.LockTimeout."""
     if row != toolkey.CONFIRM:
         toolkey.ready(call["engagement"], verified_scope, row, server, now)
@@ -5646,6 +5696,7 @@ def key_ready(call: dict[str, Any], prof: profile.Profile, verified_scope: dict[
         sealed_by_plan(entries, toolkey.obtain_slot(call["engagement"], server), plan.get("sha256"),
                        record["seq"] if record is not None else None)
     sealed_by_done(entries, toolkey.obtain_slot(call["engagement"], server))
+    held_to_seal(entries, toolkey.obtain_slot(call["engagement"], server), bound, plan is not None)
 
 
 def key_open(call: dict[str, Any], prof: profile.Profile, verified_scope: dict[str, Any], row: toolkey.Row, server: str,
@@ -5660,7 +5711,8 @@ def key_open(call: dict[str, Any], prof: profile.Profile, verified_scope: dict[s
 
 
 def key_spend(call: dict[str, Any], prof: profile.Profile, row: toolkey.Row, server: str, slot_name: str, key_id: str,
-              now: datetime, entries: list[dict[str, Any]], data: dict[str, Any], *, plan: dict[str, Any] | None = None) -> dict[str, Any]:
+              now: datetime, entries: list[dict[str, Any]], data: dict[str, Any], *, plan: dict[str, Any] | None = None,
+              bound: str | None = None) -> dict[str, Any]:
     """Spend the call's key inside its commit's check, under the chain's lock, and return the removed entry's data.
 
     A confirm call is held to confirm_once once more on these `entries`, its value spent by toolkey.spend_obtained, and
@@ -5670,14 +5722,16 @@ def key_spend(call: dict[str, Any], prof: profile.Profile, row: toolkey.Row, ser
     plan record's own work; a token spend and an unplanned confirm keep the removed shape. A planned
     confirm spends only a value a call of its own plan sealed: the slot's live added entry must add `key_id` and name
     `plan`'s record and hash (sealed_by_plan), checked here once more on these `entries`, under the lock. Every confirm,
-    planned or not, spends only a value whose sealing call ended done before this commit (sealed_by_done), checked here
-    once more too."""
+    planned or not, spends only a value whose sealing call ended done before this commit (sealed_by_done) and that `bound`
+    names (held_to_seal), both checked here once more too, so a find that replaces the value between the signature and
+    this lock is never sent under it."""
     if row != toolkey.CONFIRM:
         return toolkey.spend_at_commit(call["engagement"], slot_name, key_id, now, entries)
     confirm_once(entries, server)
     if plan is not None:
         sealed_by_plan(entries, slot_name, plan.get("sha256"), plan.get("entry"), key_id)
     sealed_by_done(entries, slot_name)
+    held_to_seal(entries, slot_name, bound, plan is not None)
     spent = toolkey.spend_obtained(call["engagement"], prof.data.get("id"), slot_name, key_id, now, entries)
     data["confirm"] = {"label": server}
     if plan is not None:
@@ -8683,7 +8737,7 @@ def _execute(
     held: Callable[[], bool] | None = None,
     kept: contextlib.ExitStack,
     statuses: tuple[str, ...] = findings.CANDIDATE, at_decoy: Callable[[], None] | None = None,
-    scope_moved: Callable[[], tuple[str, bool] | None] | None = None,
+    scope_moved: Callable[[], tuple[str, bool] | None] | None = None, of_plan: bool = False,
 ) -> Result:
     """execute's body, run under the lease of the call id execute minted. `kept` is execute's stack, which removes a
     framed call's temporary member files on every way out (FramedCapture.discard)."""
@@ -8833,7 +8887,7 @@ def _execute(
         # An ai lane profile's objective, brief and obtain form, from the signed scope entries its objective_ref, brief_ref
         # and obtain_ref inputs name (entry_slots), and a planting profile's canary, the scope's one entry for the endpoint the harness set on the call.
         # The canary field holds that entry's id and is set here alone; a profile that plants nothing carries none.
-        slots |= entry_slots(prof, values, call, egress_port, signed_scope) | script_slots(prof, values, call.get("target"), rate)
+        slots |= entry_slots(prof, values, call, egress_port, signed_scope) | script_slots(prof, values, call.get("target"), rate) | confirm_seal(prof, values, call, ref is not None or (dry_run and of_plan), dry_run)
         # So is the id of the one document a canary-plant call writes or deletes (document_slots).
         planted = canary_slots(prof.template(inputs, family=family), call.get("ai_endpoint"), signed_scope)
         if planted is not None:
@@ -8983,7 +9037,7 @@ def _execute(
         # lookup: a slot with no token, a stale one or one the chain does not name refuses the call in
         # toolkey.open_for_call's own words (toolkey.ready). Nothing is opened; the open after the gate asks again.
         try:
-            key_ready(call, prof, signed_scope, token_row, token_server, credential._now(), plan=ref)
+            key_ready(call, prof, signed_scope, token_row, token_server, credential._now(), plan=ref, bound=slots.get(profile.CONFIRM_SEAL_SLOT))
             slot_refusal = None
         except toolkey.ToolKeyError as exc:
             slot_refusal = Result("refused", call, reasons=[str(exc)], argv=template, failure_class=failure.of_error(exc, failure.POLICY))
@@ -9679,7 +9733,7 @@ def _execute(
                     # spent here is named removed in this same write, and its file is removed once that write is on
                     # disk (`unlink_spent` below), so a commit that fails before then leaves the token as it was.
                     try:
-                        lead.append((toolkey.TOOL_KEY_ENTRY, key_spend(call, prof, token_row, token_server, key_slot, token.key_id, credential._now(), entries, data, plan=plan)))
+                        lead.append((toolkey.TOOL_KEY_ENTRY, key_spend(call, prof, token_row, token_server, key_slot, token.key_id, credential._now(), entries, data, plan=plan, bound=slots.get(profile.CONFIRM_SEAL_SLOT))))
                     except toolkey.ToolKeyError as exc:
                         classed.append(failure.of_error(exc, failure.POLICY))
                         return str(exc)

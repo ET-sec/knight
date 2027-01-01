@@ -26416,6 +26416,12 @@ def _seal_done(signed, value, label="billing-api-key", plan=None, close=None):
     return key_id
 
 
+def _bound(plan=None):
+    """What a confirm call's command line says of its seal (run.confirm_seal): of-plan for a call of a plan, else the
+    hash of the chain's entry that sealed the value the label's slot holds."""
+    return profile.SEAL_OF_PLAN if plan is not None else run.live_seal(audit.entries("lab-001"), OBTAIN_SLOT)["hash"]
+
+
 @pytest.fixture
 def confirm_world(verified, home, tmp_path, monkeypatch, request):
     """The confirm profile's copy that takes its value on standard input, a signed scope with the obtain block, the
@@ -26820,11 +26826,11 @@ def test_a_planned_confirms_spend_names_the_plan_reference_and_a_token_spend_kee
     now = toolkey.key_added_at(entries, OBTAIN_SLOT, own) + timedelta(seconds=1)
     data: dict = {}
     spent = run.key_spend(world.call(), prof, toolkey.CONFIRM, "billing-api-key", OBTAIN_SLOT, own, now, entries, data,
-                          plan=dict(PLAN_REF))
+                          plan=dict(PLAN_REF), bound=_bound(PLAN_REF))
     assert spent == {"op": "removed", "source": OBTAIN_SLOT, "key_id": own, "plan": PLAN_REF}
     assert data == {"confirm": {"label": "billing-api-key"}}
     unplanned = run.key_spend(world.call(), prof, toolkey.CONFIRM, "billing-api-key", OBTAIN_SLOT, own, now, entries, {},
-                              plan=None)
+                              plan=None, bound=_bound())
     assert unplanned == {"op": "removed", "source": OBTAIN_SLOT, "key_id": own}
 
 
@@ -26875,8 +26881,8 @@ def test_a_planned_confirm_is_refused_a_value_its_plan_never_sealed(confirm_worl
     assert [e for e in _key_entries() if e["op"] == "removed"] == []
     assert records.open_tool_key("lab-001", OBTAIN_SLOT)[0] == key_id
     # The same value under no plan reference keeps the rule an unplanned confirm had.
-    run.key_ready(call, prof, world.signed, toolkey.CONFIRM, "billing-api-key", now)
-    assert run.key_spend(call, prof, toolkey.CONFIRM, "billing-api-key", OBTAIN_SLOT, key_id, now, entries, {}) == {
+    run.key_ready(call, prof, world.signed, toolkey.CONFIRM, "billing-api-key", now, bound=_bound())
+    assert run.key_spend(call, prof, toolkey.CONFIRM, "billing-api-key", OBTAIN_SLOT, key_id, now, entries, {}, bound=_bound()) == {
         "op": "removed", "source": OBTAIN_SLOT, "key_id": key_id}
 
 
@@ -26886,9 +26892,9 @@ def test_a_planned_confirm_spends_the_value_its_own_plan_sealed(confirm_world):
     prof, _, _ = profile.read("web", "confirm", None, "bearer")
     entries = audit.entries("lab-001")
     now = toolkey.key_added_at(entries, OBTAIN_SLOT, key_id) + timedelta(seconds=1)
-    run.key_ready(world.call(), prof, world.signed, toolkey.CONFIRM, "billing-api-key", now, plan={"sha256": P_SHA, "rank": 2})
+    run.key_ready(world.call(), prof, world.signed, toolkey.CONFIRM, "billing-api-key", now, plan={"sha256": P_SHA, "rank": 2}, bound=_bound(ref))
     data: dict = {}
-    spent = run.key_spend(world.call(), prof, toolkey.CONFIRM, "billing-api-key", OBTAIN_SLOT, key_id, now, entries, data, plan=dict(ref))
+    spent = run.key_spend(world.call(), prof, toolkey.CONFIRM, "billing-api-key", OBTAIN_SLOT, key_id, now, entries, data, plan=dict(ref), bound=_bound(ref))
     assert spent == {"op": "removed", "source": OBTAIN_SLOT, "key_id": key_id, "plan": ref}
     # A reference that is P's by value but not by type, or that names another record of P or another plan, is no match.
     # The float equals the int entry, so only names_record's type check refuses it.
@@ -26932,6 +26938,85 @@ def test_the_run_loop_refuses_a_planned_confirm_its_plan_never_sealed_before_the
     assert got.failure_class == failure.POLICY
     assert world.fake.runs == [] and world.opened == [] and _confirm_starts() == []
     assert records.open_tool_key("lab-001", OBTAIN_SLOT)[0] == key_id
+
+
+# --- The signature says which value a confirm sends --------------------------------------------
+# The command line, and with it args_sha256 and the approval, held the label and the form alone, so an approval signed for
+# one find covered the next one that replaced it under the same label. It now names the value by the hash of the audit
+# chain's entry that sealed it (run.confirm_seal), read in the dry run a signature is made from and again at the run, and
+# key_ready and key_spend hold the call to it (run.held_to_seal). Each test below failed before: no argument named a seal.
+def test_an_approval_signed_for_one_find_does_not_cover_the_find_that_replaces_it(confirm_world, monkeypatch):
+    world = confirm_world
+    dry = run.execute(world.call(), world.signed, world.public, dry_run=True)
+    assert dry.status == "dry_run" and dry.argv[dry.argv.index("--seal") + 1] == _bound(), dry.reasons
+    # The stand-in gate takes what the signature holds, the hash of the arguments, and nothing else.
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, *args, **kwargs: run.gate.Decision(call["args_sha256"] == dry.call["args_sha256"], ["not signed"]))
+    again = _seal_done(world.signed, OBTAIN_JWT_2)
+    got = run.execute(world.call(), world.signed, world.public)
+    assert got.status == "refused" and got.reasons == ["not signed"], got.reasons
+    assert _started(world.fake) == [] and world.opened == [] and _confirm_starts() == []
+    assert records.open_tool_key("lab-001", OBTAIN_SLOT) == (again, bytearray(OBTAIN_JWT_2.encode()))
+
+
+def test_a_find_that_replaces_the_value_after_the_gate_is_refused_under_the_chain_lock_and_stays_sealed(confirm_world, monkeypatch):
+    world = confirm_world
+    sealed_again = []
+
+    def ask(call, s, *args, **kwargs):
+        # Another second tier call ends between the gate's answer and this call's commit.
+        sealed_again.append(_seal_done(world.signed, OBTAIN_JWT_2))
+        return run.gate.Decision(True, [])
+
+    monkeypatch.setattr(run.gate, "ask", ask)
+    got = run.execute(world.call(), world.signed, world.public)
+    assert got.status == "refused" and got.reasons == [run.CONFIRM_OTHER_SEAL] and got.failure_class == failure.POLICY, got.reasons
+    assert _started(world.fake) == [] and _confirm_starts() == [] and [e for e in _key_entries() if e["op"] == "removed"] == []
+    assert records.open_tool_key("lab-001", OBTAIN_SLOT) == (sealed_again[-1], bytearray(OBTAIN_JWT_2.encode()))
+    assert all(_zeroed(opened.key) for opened in world.opened)
+
+
+def test_a_dry_run_with_no_value_in_the_slot_gives_nothing_to_sign_and_a_real_run_says_what_is_missing(confirm_world):
+    world = confirm_world
+    dry = run.execute(world.call(obtain="deploy-key"), world.signed, world.public, dry_run=True)
+    assert dry.status == "refused" and dry.reasons == [run.CONFIRM_NO_SEAL], dry.reasons
+    got = run.execute(world.call(obtain="deploy-key"), world.signed, world.public)
+    assert got.status == "refused" and "keeps no value in slot obtain--deploy-key" in got.reasons[0], got.reasons
+
+
+def test_of_plan_is_said_for_a_call_of_a_plan_alone_and_no_input_of_a_call_says_it(confirm_world, monkeypatch):
+    world = confirm_world
+
+    def seal(call, **how):
+        dry = run.execute(call, world.signed, world.public, dry_run=True, **how)
+        assert dry.status == "dry_run", dry.reasons
+        return dry.argv[dry.argv.index("--seal") + 1]
+
+    planned = dict(world.call(), plan_sha256=P_SHA, rank=2)
+    # A batch is signed from a dry run that names no plan yet, by its caller's word, and needs no value in the slot.
+    assert run.dry_of_plan(world.call()) == {"of_plan": True} and run.dry_of_plan(copy.deepcopy(SCAN)) == {}
+    assert seal(planned) == seal(world.call(), of_plan=True) == seal(world.call(obtain="deploy-key"), of_plan=True) == "of-plan"
+    assert seal(world.call()) == _bound()
+    got = run.execute(world.call(seal="of-plan"), world.signed, world.public, dry_run=True)
+    assert got.status == "refused" and "unknown input" in got.reasons[0], got.reasons
+    # That word is a dry run's alone: a real call of no plan names the entry whatever its caller says, so a hash signed
+    # over of-plan never fits it.
+    signed = run.execute(world.call(), world.signed, world.public, dry_run=True, of_plan=True).call["args_sha256"]
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, *args, **kwargs: run.gate.Decision(call["args_sha256"] == signed, ["not signed"]))
+    refused = run.execute(world.call(), world.signed, world.public, of_plan=True)
+    assert refused.status == "refused" and refused.reasons == ["not signed"], refused.reasons
+    assert _started(world.fake) == [] and world.opened == [] and _confirm_starts() == []
+
+
+def test_held_to_seal_refuses_each_fault_alone():
+    chain = [{**_sealed(), "hash": "a" * 64}]
+    # The controls: the entry's own hash, and of-plan for a planned call, whose seal sealed_by_plan holds.
+    run.held_to_seal(chain, OBTAIN_SLOT, "a" * 64, False)
+    run.held_to_seal(chain, OBTAIN_SLOT, "of-plan", True)
+    for entries, bound, planned in ((chain, "b" * 64, False), (chain, "of-plan", False), (chain, "a" * 64, True), (chain, None, False), (chain, None, True),
+                                    (chain, run.NO_SEAL, False), ([], "a" * 64, False), ([], run.NO_SEAL, False), ([], None, False), ([_sealed()], None, False)):
+        with pytest.raises(toolkey.ToolKeyError) as refused:
+            run.held_to_seal(entries, OBTAIN_SLOT, bound, planned)
+        assert str(refused.value) == run.CONFIRM_OTHER_SEAL, (entries, bound, planned)
 
 
 # --- A confirm spends only a seal whose call ended done ----------------------------------
@@ -26987,8 +27072,8 @@ def _held_to_done_seal(world, key_id, refused, plan=None, ref=None):
     now = toolkey.key_added_at(entries, OBTAIN_SLOT, key_id) + timedelta(seconds=1)
     data: dict = {}
     if not refused:
-        run.key_ready(world.call(), prof, world.signed, toolkey.CONFIRM, "billing-api-key", now, plan=plan)
-        spent = run.key_spend(world.call(), prof, toolkey.CONFIRM, "billing-api-key", OBTAIN_SLOT, key_id, now, entries, data, plan=ref)
+        run.key_ready(world.call(), prof, world.signed, toolkey.CONFIRM, "billing-api-key", now, plan=plan, bound=_bound(plan))
+        spent = run.key_spend(world.call(), prof, toolkey.CONFIRM, "billing-api-key", OBTAIN_SLOT, key_id, now, entries, data, plan=ref, bound=_bound(ref))
         assert spent["op"] == "removed" and spent["key_id"] == key_id and data == {"confirm": {"label": "billing-api-key"}}
         return
     with pytest.raises(toolkey.ToolKeyError) as early:

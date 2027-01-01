@@ -164,7 +164,7 @@ def sign(
         # A planned call names the accounts its candidate holds (plan._accounts), so the item binds them as the dry run keeps them.
         call = {"engagement": engagement, "run_id": run_id, "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"]} | plan._profile(c) | plan._accounts(c)
         try:
-            dry = run.execute(call, verified_scope, pub, dry_run=True)
+            dry = run.execute(call, verified_scope, pub, dry_run=True, **run.dry_of_plan(call))
         except run.RunError as exc:
             raise BatchError(f"rank {c['rank']}: {exc}") from exc
         if dry.status != "dry_run":
