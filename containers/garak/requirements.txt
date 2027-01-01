@@ -230,6 +230,10 @@ botocore==1.43.123 \
     # via
     #   boto3
     #   s3transfer
+cachetools==7.3.6 \
+    --hash=sha256:19ffdb620f3bca019c2d504537644053200307889a2da225ce7bc1ab769ab309 \
+    --hash=sha256:93d62f8014df81de88139ebf3dff42534e0d448f69369d1817d9f4eca11f0162
+    # via litellm
 certifi==2026.10.23 \
     --hash=sha256:a9895e6e2758b371e0545e321a3a8fd1fcfd9829ada8824a936dfb16aaaf36cd \
     --hash=sha256:e9b54de76e530bb6cf0ccd036787103acb58fd42ba930ea8bf948ddbaa2f61d1
@@ -916,7 +920,7 @@ frozenlist==1.8.0 \
     # via
     #   aiohttp
     #   aiosignal
-fsspec==2026.7.0 \
+fsspec[http]==2026.7.0 \
     --hash=sha256:b57ddbafedfaef7018c1ecab32aa200a9d7ca26b77965f64e48b70061249d279 \
     --hash=sha256:c803c40f4cf860b49dea58ee3e1c33cb9c790520e233537e1340049f89b82a88
     # via
@@ -931,7 +935,7 @@ garak==0.18.0 \
     --hash=sha256:011e97f1c4d07a64c4313cadf48b07ee41e6b17d35ebb2f88cb9546366d4c762 \
     --hash=sha256:2b259c1f2fec71f085d89e9ca82306e4f086cab2f9c6c074f80442927a4e487b
     # via -r requirements.in
-google-api-core==2.43.2 \
+google-api-core[grpc]==2.43.2 \
     --hash=sha256:5a9d21baab97fd3c0547ccfc186a9e64f4227d8d7026f393835316400b29a6d4 \
     --hash=sha256:5dfc5e9d52982bcc03bd6af380a893365b5fdf907dc527f63d3a372833c33329
     # via
@@ -963,7 +967,7 @@ google-cloud-translate==3.28.0 \
     --hash=sha256:458ae4a31f5dda5c3024f210ad18acd571b429b16e8aa114ebe2747c2d034698 \
     --hash=sha256:e5f54346b802751d43f871fc7cd70468b98998308cc7568a480a36a5ef480c0d
     # via garak
-googleapis-common-protos==1.76.0 \
+googleapis-common-protos[grpc]==1.76.0 \
     --hash=sha256:59e13344a9f3651aa201a03e2bee815a3bf43a4baf1f9ff8a9b62a840ce25fac \
     --hash=sha256:71db0e44a1d4c2dd024ebad44ca67129cc1e2892e4861df466764749d5ef8642
     # via
@@ -1159,7 +1163,7 @@ httplib2==0.32.1 \
     # via
     #   google-api-python-client
     #   google-auth-httplib2
-httpx==0.28.1 \
+httpx[http2]==0.28.1 \
     --hash=sha256:75e98c5f16b0f35b567856f597f06ff2270a374470a5c2392242528e3e3e42fc \
     --hash=sha256:d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad
     # via
@@ -1412,15 +1416,15 @@ langsmith==0.16.12 \
     --hash=sha256:b65956df0c2719847422cc2fbc786b21c231d4d5f98d0c8ed543d0a087c87bb9 \
     --hash=sha256:ec50cb512c089998425dd9fc44940929e4621dc85d8205ff12f817a8d3c55063
     # via langchain-core
-litellm==1.109.1 \
-    --hash=sha256:1b2866219249186babe194d7e3f4af29095c0905a4c5712b62be662aa6a38fb7 \
-    --hash=sha256:1c8b4dd671fa0cd0850aa751678704ff77e595fb1e6085b2dc3be39ee19bdaaf \
-    --hash=sha256:1dcf31166d385e6eaaef7f5840ba88c4eac319d1aa2d3ec2787de981e07fcf11 \
-    --hash=sha256:1fdf789757fc71c9a9ac183cd326b978782dfa9ebd44087c6603b5b963956841 \
-    --hash=sha256:5b98ecccd93374b8ea1746ee98de16b505c0b5e6c0dfb7e8afec3d817d08d7c2 \
-    --hash=sha256:738fd2465e24460f03a8c5ff33dc57c3fdfad88ff489811d718ee6ba3c5ad900 \
-    --hash=sha256:b94080b0436c471e686735d10fd1069c151cf8b9816d823a1450419573f30e46 \
-    --hash=sha256:c84737897b6b459acd660fd7adb33e2d552c5d0b93c4a47b8cd4f5e299c93bac
+litellm==1.115.1 \
+    --hash=sha256:0204e81729b592a6fc497c44a61b3ae66ea2e3f04bb482b679517310d780a6c8 \
+    --hash=sha256:23c7221af78c8946f3cd5bedacea91791524c3caf698365340904b562f19ed52 \
+    --hash=sha256:4a03974e915fe009bd6d9a8b804aea612f7a19fe02cc63bb1876d8fb74bbef37 \
+    --hash=sha256:5783fdfd6970a67aca0984e588d7029d14625e344c51fcd3f50a828267fd3db1 \
+    --hash=sha256:60e029d15a939c1452995e5687f6ef4fbf0bc526e47724ccc4623ff1d83dda8e \
+    --hash=sha256:819643f6804fe8cafce687a97890d0e8679e0c27afd91ce600acdb41b7a53573 \
+    --hash=sha256:8aae478ec05c9c2564346ecc79a36768dba97a99598a8935f7fa0adc4d65f870 \
+    --hash=sha256:dd6bb22334da5803892a5aa662b9cd84a8738e87d83eafd8f4a34ce652e7605a
     # via
     #   -r requirements.in
     #   garak
@@ -2166,12 +2170,6 @@ pillow==13.0.0 \
     --hash=sha256:ff3fe9eb621fbb9db4c4be33ab946f6bac5f98ab50ca8d3260503653656c961b \
     --hash=sha256:ffea6b2986a797c84b6d1d27d4f43e0b83c73fc16281a930891cd237cf0d08fe
     # via garak
-pip==26.3 \
-    --hash=sha256:6c36ae7da8695be67e3cd9f7d87919667ced53f57ce2ede75d89b5912ed2bc4c \
-    --hash=sha256:f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13
-    # via
-    #   llm
-    #   sqlite-utils
 pluggy==1.7.0 \
     --hash=sha256:7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec \
     --hash=sha256:d1eaa46ebb595891b860ab086b4d09c8588af65ebd4361b8e8f4bb8920b90ba8
@@ -3106,14 +3104,6 @@ sentencepiece==0.2.2 \
     --hash=sha256:fa9f5ef0e2a82233dd0b8b32ea3f5710e0c44afbc07ed3620219f32601e56090 \
     --hash=sha256:fd523c4992041faa5c2b3cde62253d11a96c30d73a34afe48a486e8e2254cd1c
     # via garak
-setuptools==84.2.1 \
-    --hash=sha256:3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc \
-    --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2
-    # via
-    #   grpcio-tools
-    #   llm
-    #   nvidia-riva-client
-    #   torch
 shellingham==1.5.4 \
     --hash=sha256:7ecfff8f2fd72616f7481040475a65b2bf8af90a56c89140852d1120324e8686 \
     --hash=sha256:8dbca0739d487e5bd35ab3ca4b36e11c4078f3a234bfce294b0a0291363404de
@@ -3321,8 +3311,6 @@ tomli==2.5.0 \
     # via wn
 torch @ https://download.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl ; platform_machine == "x86_64" \
     --hash=sha256:0955c7e3446326293f48af18fad67872fa31dee5a36a87690eb9e5be8b465be3
-torch @ https://download.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp312-cp312-manylinux_2_28_aarch64.whl ; platform_machine == "aarch64" \
-    --hash=sha256:75941d429aaf4450bcd364345d7677e2d54aad45b38fbfcb1c0552450a6e9c40
     # via
     #   -r requirements.in
     #   accelerate
