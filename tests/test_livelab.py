@@ -341,6 +341,7 @@ AGENTS_LIVE_TESTS = {
         "test_the_ollama_template_finds_the_labs_ollama",
         "test_the_server_heard_what_the_record_counts_and_nothing_else",
         "test_the_shops_own_template_finds_the_shop",
+        "test_a_call_for_two_templates_by_their_ids_runs_those_two_and_no_other",
         "test_a_port_nobody_answers_ends_the_run_early_and_is_never_clean",
         "test_a_host_outside_the_scope_is_refused_and_hears_nothing",
     )
