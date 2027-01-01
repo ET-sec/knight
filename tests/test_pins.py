@@ -599,6 +599,12 @@ def test_a_comment_line_ends_a_continuation_in_a_requirements_file_as_pip_reads_
         (".github/workflows/ci.yml", 8, "reads scripts/requirements.txt, whose line 4 (zizmor==1.17.0) has no --hash=sha256:")]
 
 
+def test_no_dependabot_entry_rebases_its_pull_request_by_itself():
+    # Failed before: no entry said it, so each merge to main started the CI run of every open update again.
+    entries = yaml.safe_load((REPO / ".github" / "dependabot.yml").read_text())["updates"]
+    assert entries and [e for e in entries if e.get("rebase-strategy") != "disabled"] == []
+
+
 def test_every_pip_install_in_the_real_repository_is_hashed():
     installs = pins.pip_installs(REPO)
     assert [(i.file, i.problem) for i in installs if i.problem] == []

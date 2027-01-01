@@ -5,6 +5,8 @@ version: 2
 # pull request a week: one for the docker folders together, one for the stealth
 # image's own docker entry, and one for each other entry. The grouping saves GitHub Actions minutes, since each pull request
 # runs CI.
+# No entry rebases its pull request by itself. Each merge to main started every open one's CI run again, and those runs
+# held the hosted machines for an hour. A person asks for the rebase before reading one: a comment, @dependabot rebase.
 # The image pins inside profiles/*.yaml are not a format Dependabot reads; the
 # tool-freshness workflow covers them when it runs, and its daily timer is out
 # for now (docs/engineering/known-gaps.md).
@@ -12,113 +14,132 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   - package-ecosystem: pip
     directory: /scripts
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # requirements-dev.txt, compiled from pyproject.toml with hashes.
   - package-ecosystem: pip
     directory: /
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # The crawler's lock file, compiled from requirements.in with hashes (containers/crawler/README.md).
   - package-ecosystem: pip
     directory: /containers/crawler
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # garak's lock file, compiled from requirements.in with hashes (containers/garak/README.md).
   - package-ecosystem: pip
     directory: /containers/garak
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # re-identify's lock file: LIEF, by the hashes of the two wheels its image installs (containers/re-identify/README.md).
   - package-ecosystem: pip
     directory: /containers/re-identify
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # Snyk Agent Scan's lock file, compiled from requirements.in with hashes (containers/agent-scan/README.md).
   - package-ecosystem: pip
     directory: /containers/agent-scan
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # PyRIT's lock file, compiled from requirements.in and overrides.txt with hashes (containers/pyrit/README.md).
   - package-ecosystem: pip
     directory: /containers/pyrit
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # The disguised crawl's lock file, compiled from requirements.in with hashes (containers/stealth/requirements.txt).
   - package-ecosystem: pip
     directory: /containers/stealth
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # The recording relay's lock file, h11 alone by the wheel's hash (sandbox/proxy/requirements.txt).
   - package-ecosystem: pip
     directory: /sandbox/proxy
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # The lab's gRPC server's lock file, wheels alone and each by its hash (lab/grpc/Dockerfile).
   - package-ecosystem: pip
     directory: /lab/grpc
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # naabu is built from source against this module file (containers/naabu/Dockerfile).
   - package-ecosystem: gomod
     directory: /containers/naabu
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # kubescape is built from source against this module file (containers/kubescape/Dockerfile).
   - package-ecosystem: gomod
     directory: /containers/kubescape
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # nuclei is built from source against this module file too (containers/nuclei/Dockerfile).
   - package-ecosystem: gomod
     directory: /containers/nuclei
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # subfinder is built from source against this module file (containers/subfinder/Dockerfile).
   - package-ecosystem: gomod
     directory: /containers/subfinder
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # S3Scanner is built from source against this module file (containers/s3scanner/Dockerfile).
   - package-ecosystem: gomod
     directory: /containers/s3scanner
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # dnsx is built from source against this module file (containers/dnsx/Dockerfile).
   - package-ecosystem: gomod
     directory: /containers/dnsx
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # ffuf is built from source against this module file as well (containers/ffuf/Dockerfile).
   - package-ecosystem: gomod
     directory: /containers/ffuf
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # And grpcurl is built from source against this one (containers/grpcurl/Dockerfile).
   - package-ecosystem: gomod
     directory: /containers/grpcurl
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # The in-image wrapper's module (sandbox/wrapper/README.md). It lists no requirement today, so this entry proposes
@@ -126,16 +147,19 @@ updates:
   - package-ecosystem: gomod
     directory: /sandbox/wrapper
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   - package-ecosystem: npm
     directory: /
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   - package-ecosystem: docker-compose
     directory: /lab
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # One line per folder with a Dockerfile, here or in the stealth entry below.
@@ -210,6 +234,7 @@ updates:
       - /containers/zap-active
       - /containers/zeek
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
   # The disguised crawl's image in an entry of its own: its
@@ -224,5 +249,6 @@ updates:
     ignore:
       - dependency-name: "playwright/python"
     schedule: { interval: weekly }
+    rebase-strategy: disabled
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
