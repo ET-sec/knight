@@ -714,16 +714,21 @@ def _resolve(engagement: str, account_id: str, verified_scope: dict[str, Any], k
             secret[:] = bytes(len(secret))
 
 
+UNNAMED_PROVIDER = "a provider the audit chain does not name"
+
+
 def cloud_keys_given(engagement: str) -> list[tuple[str, str, int]]:
     """The handle, the provider and the number of keys of each sealed source the audit chain says a cloud_token was added to.
 
     It is read from the chain alone, never from a scope: an account a later scope dropped, or gave another handle, is still
-    named, and a key removed or replaced since still counts, as removing Knight's copy ends no key at the provider."""
+    named, and a key removed or replaced since still counts, as removing Knight's copy ends no key at the provider. An entry that
+    names no provider is said to name none (UNNAMED_PROVIDER)."""
     found: dict[tuple[str, str], set[str]] = {}
     for e in audit.entries(engagement):
         d = e.get("data")
         if e.get("kind") == TOOL_KEY_ENTRY and isinstance(d, dict) and d.get("op") == "added" and d.get("kind") == CLOUD_TOKEN:
-            found.setdefault((str(d.get("source")).removeprefix(PREFIX), str(d.get("provider"))), set()).add(str(d.get("key_id")))
+            provider = d["provider"] if isinstance(d.get("provider"), str) and d["provider"] else UNNAMED_PROVIDER
+            found.setdefault((str(d.get("source")).removeprefix(PREFIX), provider), set()).add(str(d.get("key_id")))
     return [(handle, provider, len(keys)) for (handle, provider), keys in sorted(found.items())]
 
 

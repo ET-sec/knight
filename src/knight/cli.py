@@ -6473,7 +6473,7 @@ def _cloud_keys_to_end(engagement: str, purged: bool) -> None:
     if given is None:
         print("by hand: the audit chain could not be read again, so Knight cannot name the cloud keys it was given: rotate or delete each one at its provider")
         return
-    copy = "close deleted Knight's copy" if purged else "Knight's copy may still be on this machine, see NOT purged above"
+    copy = "close deleted the copy in Knight's own store, and a backup may still hold one" if purged else "Knight's copy may still be on this machine, see NOT purged above"
     steps = [f"rotate or delete {'the key' if count == 1 else f'all {count} keys'} kept under the handle {t(handle)} at {t(provider)}" for handle, provider, count in given]
     for step in steps:
         print(f"by hand: {step}; {copy}, and a key lives on at its provider until it is ended there")

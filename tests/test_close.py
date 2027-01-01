@@ -285,7 +285,7 @@ def test_close_ends_with_every_cloud_key_the_chain_names_whatever_the_closing_sc
         monkeypatch.setattr(close, "PURGES", tuple((name, cut if name == "sealed store" else purge) for name, purge in close.PURGES))
     assert cli.main(["engagement", "close", ENGAGEMENT, "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1])]) == (0 if purged else 1)
     lines = capsys.readouterr().out.splitlines()
-    copy = "close deleted Knight's copy" if purged else "Knight's copy may still be on this machine, see NOT purged above"
+    copy = "close deleted the copy in Knight's own store, and a backup may still hold one" if purged else "Knight's copy may still be on this machine, see NOT purged above"
     assert lines[-2:] == [f"by hand: rotate or delete {these} at github; {copy}, and a key lives on at its provider until it is ended there"
                           for these in ("all 2 keys kept under the handle gh-reader-key", "the key kept under the handle gh-second-key")]
     assert "close cannot reach:" in lines[:-2]

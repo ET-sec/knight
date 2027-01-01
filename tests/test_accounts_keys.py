@@ -1337,6 +1337,18 @@ def test_a_host_that_keeps_its_core_limit_refuses_a_cloud_token_in_words_before_
     assert "refuse: no cloud token is taken or opened: core dumps could not be switched off" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("held", [{}, {"provider": None}, {"provider": ""}, {"provider": ["github"]}])
+def test_a_cloud_keys_entry_that_names_no_provider_is_said_to_name_none(monkeypatch, capsys, held):
+    """Failed before: the line sent a person to end the key at None."""
+    entry = {"kind": accounts.TOOL_KEY_ENTRY, "data": {"op": "added", "kind": "cloud_token", "source": f"{accounts.PREFIX}gh-reader-key", "key_id": "0" * 16, **held}}
+    monkeypatch.setattr(accounts.audit, "entries", lambda engagement: [entry])
+    monkeypatch.setattr(sys, "stdin", _Stdin(tty=False))
+    assert accounts.cloud_keys_given(ENGAGEMENT) == [("gh-reader-key", accounts.UNNAMED_PROVIDER, 1)]
+    cli._cloud_keys_to_end(ENGAGEMENT, True)
+    said = capsys.readouterr().out
+    assert "at a provider the audit chain does not name; close deleted the copy in Knight's own store, and a backup may still hold one" in said and "None" not in said
+
+
 def test_a_cloud_key_knight_was_ever_given_is_named_from_the_chain_and_asked_about_last(signed_cloud, monkeypatch, capsys):
     """Failed before: close said nothing of a cloud key, whose life goes on at the provider after Knight's copy is gone."""
     def said(purged: bool = True) -> list[str]:
@@ -1354,13 +1366,13 @@ def test_a_cloud_key_knight_was_ever_given_is_named_from_the_chain_and_asked_abo
     # With no terminal nothing is asked, and the step is printed.
     monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("asked with no terminal"))
     lives = "and a key lives on at its provider until it is ended there"
-    assert said() == [f"by hand: rotate or delete the key kept under the handle gh-reader-key at github; close deleted Knight's copy, {lives}"]
+    assert said() == [f"by hand: rotate or delete the key kept under the handle gh-reader-key at github; close deleted the copy in Knight's own store, and a backup may still hold one, {lives}"]
     # A key replaced and one removed each live on at the provider, so both are counted.
     accounts.add(ENGAGEMENT, "gh-reader", bytearray(second), verified, kind="cloud_token")
     accounts.remove(ENGAGEMENT, "gh-reader", verified)
     assert accounts.cloud_keys_given(ENGAGEMENT) == [("gh-reader-key", "github", 2)]
     step = "rotate or delete all 2 keys kept under the handle gh-reader-key at github"
-    printed = f"by hand: {step}; close deleted Knight's copy, {lives}"
+    printed = f"by hand: {step}; close deleted the copy in Knight's own store, and a backup may still hold one, {lives}"
     # A purge that failed never reads as a copy deleted.
     assert said(purged=False) == [f"by hand: {step}; Knight's copy may still be on this machine, see NOT purged above, {lives}"]
     # On a terminal the step stands before the question, whatever is answered, at the end of the input and at Ctrl-C too.
