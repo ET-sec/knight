@@ -17,12 +17,12 @@
 # (GHSA-jhxf-6qff-p2jg, GHSA-mr7c-36pq-2g89) that PowerShell's own copies no longer have.
 #
 # linux/amd64 only, as invoke-atomic: the Ubuntu snapshot archive serves no arm64 packages.
-FROM ubuntu:noble@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS unpack
+FROM ubuntu:noble@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS unpack
 ADD --checksum=sha256:a65a8c81e51dbc4d4f492c737b0a0c635444107748bfb470b04819932dde79eb https://github.com/PowerShell/PowerShell/releases/download/v7.7.1/powershell-7.7.1-linux-x64.tar.gz /tmp/powershell-7.7.1-linux-x64.tar.gz
 RUN --network=none ["/bin/sh", "-c", "test \"$(dpkg --print-architecture)\" = amd64 || { echo 'the emulate host builds for linux/amd64 only' >&2; exit 1; }; mkdir -p /opt/microsoft/powershell/7 && tar --no-same-owner -xzf /tmp/powershell-7.7.1-linux-x64.tar.gz -C /opt/microsoft/powershell/7 && chmod -R go-w /opt/microsoft/powershell/7 && chmod 0755 /opt/microsoft/powershell/7/pwsh && rm -r /opt/microsoft/powershell/7/Modules/Microsoft.PowerShell.PSResourceGet"]
 
 # The .NET runtime dependencies image, which holds the libraries the self-contained PowerShell build needs.
-FROM mcr.microsoft.com/dotnet/runtime-deps:10.0-noble@sha256:77715ec065db6f182bcccc57fe46b35d526b81d31c0bb0ff951ade2d2adcd414
+FROM mcr.microsoft.com/dotnet/runtime-deps:10.0-noble@sha256:14ef568e29509363c849d0817d7cce71220d0c8b14d30911546320c956c09329
 ENV POWERSHELL_TELEMETRY_OPTOUT=1 POWERSHELL_UPDATECHECK=Off DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 # openssh-server, openssh-client and what they need beyond the base, from the Ubuntu snapshot of 2026-12-01.
 ADD --checksum=sha256:542aff2395eb912a56833e11a78076342779689d8fede7adcf08d1d6b0d0cd8b https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/a/adduser/adduser_3.137ubuntu1_all.deb /tmp/debs/adduser_3.137ubuntu1_all.deb

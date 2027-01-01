@@ -16,7 +16,7 @@
 #
 # linux/amd64 only: Docker Hub publishes this image for linux/amd64 alone (every tag read 2026-12-22), so the digest
 # below is a single-platform manifest and a build on any other architecture stops at the first step with one line.
-FROM metasploitframework/metasploit-framework:6.5.14@sha256:bec4e92cb203ae8a99883b424aaa063cd566b25a791be8bbe53facdc91995bda
+FROM metasploitframework/metasploit-framework:6.5.15@sha256:bd360ec67043cfaad9c76d73da3871aa3e6c0b559001ca5ef35ead92df9bc95f
 # The base gives ruby and nmap cap_net_raw and cap_net_bind_service as file capabilities. A Knight container drops
 # every capability, and the kernel refuses to exec a file whose capabilities it cannot grant, so both lose theirs.
 RUN --network=none ["/bin/sh", "-c", "test \"$(uname -m)\" = x86_64 || { echo 'metasploit builds for linux/amd64 only' >&2; exit 1; }; /usr/sbin/setcap -r \"$(command -v ruby)\" && /usr/sbin/setcap -r \"$(command -v nmap)\""]

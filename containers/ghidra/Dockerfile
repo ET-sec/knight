@@ -44,7 +44,7 @@ RUN --network=none ["/bin/sh", "-c", "set -e; cd /opt/ghidra/Ghidra; rm -r Featu
 # Ghidra's release ships native programs for Linux on x86-64 and none for Linux on arm64, so an arm64 build makes them
 # here from the C and C++ sources in the zip, with Gradle offline, and an amd64 build only checks the shipped decompiler
 # is there. The compiler comes with the base, so nothing is installed. Nothing of this stage but /out reaches the image.
-FROM buildpack-deps:noble@sha256:a0d10ee2f90330d0edd3cd4031828cae6c68b40b1b735b015e99481dcf91a2bb AS natives
+FROM buildpack-deps:noble@sha256:42e7fbab75ab3c113e5073aea57167119b3721103eeb803d6313f98fd1d58425 AS natives
 ARG TARGETARCH
 COPY --from=unpack /opt/java/openjdk /opt/java/openjdk
 COPY --from=unpack /opt/gradle /opt/gradle

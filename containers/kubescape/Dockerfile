@@ -42,7 +42,7 @@ RUN --network=none ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "/out/kn
 # framework at least, then made read-only by every user. pip, ensurepip and every shell are then removed, and the build
 # fails if pip or ensurepip is left. The cleanup runs after everything another stage hands over, so it is the last step
 # that changes the base (scripts/check_repo.py check_python_cleanup).
-FROM python:3.15-slim-trixie@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
+FROM python:3.15-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
 COPY --from=build --chmod=0555 /out/kubescape /opt/knight/bin/kubescape
 COPY rules/ /opt/knight/artifacts/

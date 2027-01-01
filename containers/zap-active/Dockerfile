@@ -64,7 +64,7 @@
 # requirements-dev.txt pins. scripts/check_repo.py
 # check_extra_builds holds each stage to the base containers/zap/tool.lock locks or to
 # nmap's Go builder, and the last FROM, with no stage name, to that base.
-FROM ghcr.io/zaproxy/zaproxy:2.17.1@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c AS pyyaml
+FROM ghcr.io/zaproxy/zaproxy:2.17.1@sha256:fe2488fefce791fb4cb8588a19b0a3b055f50c66fb6fb729e0f91e3a2c9d88d8 AS pyyaml
 
 FROM golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS wrapper
 WORKDIR /src
@@ -72,7 +72,7 @@ COPY wrapper/ ./
 ENV CGO_ENABLED=0 GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off
 RUN ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "/out/knight-wrapper", "."]
 
-FROM ghcr.io/zaproxy/zaproxy:2.17.1@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
+FROM ghcr.io/zaproxy/zaproxy:2.17.1@sha256:fe2488fefce791fb4cb8588a19b0a3b055f50c66fb6fb729e0f91e3a2c9d88d8
 USER root
 # ascanrulesBeta is not in the base image, so the active image fetches the one version Knight lets in (release 67,
 # the version ZAP 2.17 blesses) from the maker's own release and checks it against its pinned SHA-256 before anything

@@ -30,7 +30,7 @@ RUN --network=none up="$(go list -m -f '{{.Dir}}' github.com/projectdiscovery/su
 RUN --network=none GOPROXY=off go build -trimpath -ldflags='-s -w' -o /out/subfinder github.com/projectdiscovery/subfinder/v2/cmd/subfinder
 
 # The image Knight runs: naabu's base, by the same digest, with no package added.
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 COPY --from=build --chmod=0555 /out/subfinder /usr/local/bin/subfinder
 # No shell and no package manager at run time: busybox (/bin/sh), apk and its helpers are removed last, as in naabu's
 # image. apk's database is kept, so a scanner still sees every package left.

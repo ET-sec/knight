@@ -10,7 +10,7 @@
 # Knight's wrapper, knight_jwt.py, is the entrypoint: it imports jwt_tool's forging
 # functions, so jwt_tool's own console never runs, and sends each request itself with certificates checked. Its offline
 # mode reads one word list of the archive, jwt-common.txt, whose SHA-256 the RUN checks.
-FROM python:3.12-slim-trixie@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
+FROM python:3.15-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
 ADD --checksum=sha256:9ba64c43d965b3e5119807354abbb50cd40212a8a41c5fef873875e87d72d76d https://github.com/ticarpi/jwt_tool/archive/3bc7407cf2222d6a821dcc19c776e5a1b1cb9a9b.tar.gz /tmp/src/3bc7407cf2222d6a821dcc19c776e5a1b1cb9a9b.tar.gz
 ADD --checksum=sha256:cf642efadaf0a8ebbbf4bc7a31cec2f9b5f21a9f726f4ccbb08192c9c26f43a5 https://files.pythonhosted.org/packages/33/d1/8bb87d21e9aeb323cc03034f5eaf2c8f69841e40e4853c2627edf8111ed3/termcolor-3.3.0-py3-none-any.whl /tmp/wheels/termcolor-3.3.0-py3-none-any.whl
