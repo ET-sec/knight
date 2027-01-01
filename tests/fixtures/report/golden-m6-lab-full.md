@@ -2,7 +2,7 @@
 
 Tier\: full\. Renderer\: `knight.report/20`\.
 
-As of audit chain entry 11\, hash `94493adfccbe2f3aa5c75c46d304cb2ff4144b045e3db3624f66eb6f69e79610`\. That entry was written `2027-12-30T10:00:00.013000Z`\.
+As of audit chain entry 11\, hash `b64aadcffaa5ea95c7888cce8e18c8fc29d1dbf1d76fe5ca01ad552eda0191ef`\. That entry was written `2027-12-30T10:00:00.013000Z`\.
 
 The head has no outside anchor and this report is self attested\: Knight built it from its own audit chain and records\, and someone who can rewrite that chain on this machine can change what the report says\.
 
@@ -138,17 +138,17 @@ Each claim\, the audit chain entries it rests on with their hashes\, and the rec
 
 | Claim | Kind | Chain entries | Entry hashes | SHA\-256 |
 |---|---|---|---|---|
-| c1 | `call` | 6\, 8 | `9052e0408eabc1310fbe539cba56c781d16df5d42c4fa112f0dcc5fcbe1d34d6`\, `b10be6186f92fd860fd22f9d7efbdcc3bb3867704edc947834e40111cac156cb` | `6c27f9a4782d8730ef6196bd34ddb4b209cb1ec6e9396cf6c9ec30e7cde5decf`\, `15fb963c2ac524bc27a0d0a949177fb496c1551bb64fe364d151518320c88c7b` |
-| c2 | `finding` | 11 | `94493adfccbe2f3aa5c75c46d304cb2ff4144b045e3db3624f66eb6f69e79610` | none |
-| c3 | `osint_facts` | 11 | `94493adfccbe2f3aa5c75c46d304cb2ff4144b045e3db3624f66eb6f69e79610` | none |
-| c4 | `authorization_check` | 11 | `94493adfccbe2f3aa5c75c46d304cb2ff4144b045e3db3624f66eb6f69e79610` | none |
+| c1 | `call` | 6\, 8 | `70c8a0861ca759c2515bb0a107ada904b5ba7ef3e6b102da50d204343dda7491`\, `aab5bcbe895d6ea0be94a4b5f6aaa7a9f685fee08b72593f623f77b9a9da2e43` | `6c27f9a4782d8730ef6196bd34ddb4b209cb1ec6e9396cf6c9ec30e7cde5decf`\, `15fb963c2ac524bc27a0d0a949177fb496c1551bb64fe364d151518320c88c7b` |
+| c2 | `finding` | 11 | `b64aadcffaa5ea95c7888cce8e18c8fc29d1dbf1d76fe5ca01ad552eda0191ef` | none |
+| c3 | `osint_facts` | 11 | `b64aadcffaa5ea95c7888cce8e18c8fc29d1dbf1d76fe5ca01ad552eda0191ef` | none |
+| c4 | `authorization_check` | 11 | `b64aadcffaa5ea95c7888cce8e18c8fc29d1dbf1d76fe5ca01ad552eda0191ef` | none |
 | c5 | `scope` | none | none | `b428baeb02072a0a183b6348a1c3c1f6be2688253bf204dd765d7e28a8b4e60c` |
-| c6 | `plan` | 11 | `94493adfccbe2f3aa5c75c46d304cb2ff4144b045e3db3624f66eb6f69e79610` | none |
-| c7 | `joust_verdict` | 6\, 10 | `9052e0408eabc1310fbe539cba56c781d16df5d42c4fa112f0dcc5fcbe1d34d6`\, `cdcc7c3aa556a830fe44c9be3fe9c861248095ca90c4d97583d694512dbac3aa` | `03f861114a403ac69d16ea6946053b27c17a739ff897160d4daf1e19286d4203` |
-| c8 | `joust_verdict` | 8\, 11 | `b10be6186f92fd860fd22f9d7efbdcc3bb3867704edc947834e40111cac156cb`\, `94493adfccbe2f3aa5c75c46d304cb2ff4144b045e3db3624f66eb6f69e79610` | `03f861114a403ac69d16ea6946053b27c17a739ff897160d4daf1e19286d4203` |
-| c9 | `joust_verdict` | 6\, 8\, 10\, 11 | `9052e0408eabc1310fbe539cba56c781d16df5d42c4fa112f0dcc5fcbe1d34d6`\, `b10be6186f92fd860fd22f9d7efbdcc3bb3867704edc947834e40111cac156cb`\, `cdcc7c3aa556a830fe44c9be3fe9c861248095ca90c4d97583d694512dbac3aa`\, `94493adfccbe2f3aa5c75c46d304cb2ff4144b045e3db3624f66eb6f69e79610` | `03f861114a403ac69d16ea6946053b27c17a739ff897160d4daf1e19286d4203` |
-| c10 | `plan` | 2 | `160bb0bed0b7371581500201ff8a45422004d2ccb25e8d028212bcf9a1df4d91` | none |
-| c11 | `call` | 5\, 6 | `1942d6578d5f8a031b9340891cc7c0aff5b53fc36d1c3935f7f7fa49f2b29b5f`\, `9052e0408eabc1310fbe539cba56c781d16df5d42c4fa112f0dcc5fcbe1d34d6` | `6c27f9a4782d8730ef6196bd34ddb4b209cb1ec6e9396cf6c9ec30e7cde5decf` |
-| c12 | `call` | 7\, 8 | `3bebd7ef604f4ce7d124fa6f1e862ec394dddb88f4fff484ff6120c80e92be62`\, `b10be6186f92fd860fd22f9d7efbdcc3bb3867704edc947834e40111cac156cb` | `15fb963c2ac524bc27a0d0a949177fb496c1551bb64fe364d151518320c88c7b` |
-| c13 | `call` | 6 | `9052e0408eabc1310fbe539cba56c781d16df5d42c4fa112f0dcc5fcbe1d34d6` | `6c27f9a4782d8730ef6196bd34ddb4b209cb1ec6e9396cf6c9ec30e7cde5decf`\, `551a0036da9f47193e1ba6f80e4dd87a2165da88e287d3546ee9c3de91e2a33a` |
-| c14 | `call` | 8 | `b10be6186f92fd860fd22f9d7efbdcc3bb3867704edc947834e40111cac156cb` | `15fb963c2ac524bc27a0d0a949177fb496c1551bb64fe364d151518320c88c7b`\, `ec83c361b5ae7cc61e978864edb7ed52b55f2565e5ab8048678e56121400c14a` |
+| c6 | `plan` | 11 | `b64aadcffaa5ea95c7888cce8e18c8fc29d1dbf1d76fe5ca01ad552eda0191ef` | none |
+| c7 | `joust_verdict` | 6\, 10 | `70c8a0861ca759c2515bb0a107ada904b5ba7ef3e6b102da50d204343dda7491`\, `6dbf3976b47846f79cd5a2b2ea7dae954f48f1cfec6ed6b82be25f36b5102da0` | `03f861114a403ac69d16ea6946053b27c17a739ff897160d4daf1e19286d4203` |
+| c8 | `joust_verdict` | 8\, 11 | `aab5bcbe895d6ea0be94a4b5f6aaa7a9f685fee08b72593f623f77b9a9da2e43`\, `b64aadcffaa5ea95c7888cce8e18c8fc29d1dbf1d76fe5ca01ad552eda0191ef` | `03f861114a403ac69d16ea6946053b27c17a739ff897160d4daf1e19286d4203` |
+| c9 | `joust_verdict` | 6\, 8\, 10\, 11 | `70c8a0861ca759c2515bb0a107ada904b5ba7ef3e6b102da50d204343dda7491`\, `aab5bcbe895d6ea0be94a4b5f6aaa7a9f685fee08b72593f623f77b9a9da2e43`\, `6dbf3976b47846f79cd5a2b2ea7dae954f48f1cfec6ed6b82be25f36b5102da0`\, `b64aadcffaa5ea95c7888cce8e18c8fc29d1dbf1d76fe5ca01ad552eda0191ef` | `03f861114a403ac69d16ea6946053b27c17a739ff897160d4daf1e19286d4203` |
+| c10 | `plan` | 2 | `481bfd345b7dbffa9e2d22df517a43613b250d916048c4531fa49737489dfd3e` | none |
+| c11 | `call` | 5\, 6 | `fd1221bf35777254fdc08982fe42a6ef1d605604072417d88c1edf4c43ca6230`\, `70c8a0861ca759c2515bb0a107ada904b5ba7ef3e6b102da50d204343dda7491` | `6c27f9a4782d8730ef6196bd34ddb4b209cb1ec6e9396cf6c9ec30e7cde5decf` |
+| c12 | `call` | 7\, 8 | `10f55ba1fb3e2f776e8ac82ea26bace17fedae033d2d4150bd5d9248f12df916`\, `aab5bcbe895d6ea0be94a4b5f6aaa7a9f685fee08b72593f623f77b9a9da2e43` | `15fb963c2ac524bc27a0d0a949177fb496c1551bb64fe364d151518320c88c7b` |
+| c13 | `call` | 6 | `70c8a0861ca759c2515bb0a107ada904b5ba7ef3e6b102da50d204343dda7491` | `6c27f9a4782d8730ef6196bd34ddb4b209cb1ec6e9396cf6c9ec30e7cde5decf`\, `551a0036da9f47193e1ba6f80e4dd87a2165da88e287d3546ee9c3de91e2a33a` |
+| c14 | `call` | 8 | `aab5bcbe895d6ea0be94a4b5f6aaa7a9f685fee08b72593f623f77b9a9da2e43` | `15fb963c2ac524bc27a0d0a949177fb496c1551bb64fe364d151518320c88c7b`\, `ec83c361b5ae7cc61e978864edb7ed52b55f2565e5ab8048678e56121400c14a` |
