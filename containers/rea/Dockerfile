@@ -30,7 +30,7 @@ RUN --network=none ["/bin/sh", "-c", "set -e; mkdir /tmp/unpacked; cd /tmp/unpac
 # The two parts with published holes go out, as in ghidra's image.
 RUN --network=none ["/bin/sh", "-c", "set -e; cd /opt/ghidra/Ghidra; rm -r Features/GhidraServer/data/yajsw-stable-13.18; rm Framework/Generic/lib/guava-32.1.3-jre.jar; install -m 0644 /tmp/guava-33.7.2-jre.jar Framework/Generic/lib/guava-33.7.2-jre.jar; test $(find /opt/ghidra -name 'guava-*.jar' | wc -l) = 1"]
 
-FROM buildpack-deps:noble@sha256:a0d10ee2f90330d0edd3cd4031828cae6c68b40b1b735b015e99481dcf91a2bb AS natives
+FROM buildpack-deps:noble@sha256:42e7fbab75ab3c113e5073aea57167119b3721103eeb803d6313f98fd1d58425 AS natives
 ARG TARGETARCH
 COPY --from=unpack /opt/java/openjdk /opt/java/openjdk
 COPY --from=unpack /opt/gradle /opt/gradle
@@ -39,7 +39,7 @@ ENV JAVA_HOME=/opt/java/openjdk GRADLE_USER_HOME=/tmp/gradle-home
 RUN --network=none ["/bin/sh", "-c", "set -e; mkdir /out; case \"$TARGETARCH\" in amd64) test -x /opt/ghidra/Ghidra/Features/Decompiler/os/linux_x86_64/decompile;; arm64) cd /opt/ghidra/support/gradle; /opt/gradle/bin/gradle --offline --no-daemon buildNatives; cd /opt/ghidra; for built in Ghidra/Features/Decompiler:decompile Ghidra/Features/Decompiler:sleigh Ghidra/Features/FileFormats:lzfse GPL/DemanglerGnu:demangler_gnu_v2_24 GPL/DemanglerGnu:demangler_gnu_v2_41; do module=${built%:*}; name=${built#*:}; install -D -m 0555 \"$module/build/os/linux_arm_64/$name\" \"/out/$module/os/linux_arm_64/$name\"; done;; *) echo 'ghidra builds for linux/amd64 and linux/arm64 only' >&2; exit 1;; esac"]
 
 # REA and its packages, and the Node they run on.
-FROM node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS packages
+FROM node:26.15.1-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS packages
 WORKDIR /opt/rea
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --omit=dev --omit=optional --no-audit --no-fund

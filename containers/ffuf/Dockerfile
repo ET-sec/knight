@@ -34,7 +34,7 @@ RUN --network=none GOPROXY=off go build -trimpath -ldflags='-s -w' -o /out/ffuf 
 # The image Knight runs: the same base, standard library only, so nothing is installed. pip, ensurepip and every shell
 # are removed, and the build fails if pip or ensurepip is left. The cleanup runs after the binary is copied in, so it
 # is the last step that changes the base (scripts/check_repo.py check_python_cleanup).
-FROM python:3.15-slim-trixie@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
+FROM python:3.15-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
 COPY --from=build /out/ffuf /usr/local/bin/ffuf
 # The trust list an https call checks the target's certificate against: Mozilla's bundle, config/authorization/cacert.pem
