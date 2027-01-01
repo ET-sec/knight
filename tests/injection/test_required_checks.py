@@ -4,8 +4,8 @@ The exit criterion of the recorded advisor attacks ends with "the
 required-check count is unchanged". Every job in .github/workflows/ci.yml is
 a required check on main, the unit test shards too (config/facts.yaml,
 `required_checks`), and scripts/facts.py
-counts that fact as the jobs of ci.yml. The count is seventeen
-since the eighth lab job lab-8 landed, and AGENTS.md names the seventeen jobs beside the
+counts that fact as the jobs of ci.yml. The count is eighteen
+since the sixth shard unit-6 landed, and AGENTS.md names the eighteen jobs beside the
 `required_checks` marker. The recorded attacks run in those shards, which
 between them name every test module under tests/, so they add no check.
 
@@ -59,8 +59,8 @@ NEGATIVE = Path(__file__).resolve().parent / "data" / "workflow-pull-request.yml
 # lab-8 the eighth).
 BEFORE = ("policy", "lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6", "lab-7", "lab-8", "repo-checks", "secrets", "workflow-audit")
 # The unit test shards the policy job needs, required checks as well.
-SHARDS = ("unit-1", "unit-2", "unit-3", "unit-4", "unit-5")
-WORDS = {"seventeen": 17}
+SHARDS = ("unit-1", "unit-2", "unit-3", "unit-4", "unit-5", "unit-6")
+WORDS = {"eighteen": 18}
 
 # The one place a ci.yml job reads the schedule: the freshness flag of check_repo.py.
 FRESHNESS_FLAG = ("repo-checks", "${{ github.event_name == 'schedule' && '--strict-freshness' || '' }}")
@@ -280,9 +280,9 @@ def test_the_gate_script_of_shards_that_run_everywhere_passes_no_skip_on_any_eve
             env[facts.result_variable(shard)], env[facts.collected_variable(shard)] = result, count
         return subprocess.run(["bash", "-e", "-c", step["run"]], env=env, capture_output=True, text=True, timeout=30, check=False).returncode
 
-    passed, counts = ["success"] * len(SHARDS), ["10", "10", "5", "3", "2"]
+    passed, counts = ["success"] * len(SHARDS), ["10", "10", "4", "3", "2", "1"]
     assert ended(passed, counts) == 0
-    assert ended(SKIPPED, [""] * len(SHARDS)) == 1 and ended(passed, ["10", "10", "5", "3", "1"]) == 1
+    assert ended(SKIPPED, [""] * len(SHARDS)) == 1 and ended(passed, ["10", "10", "4", "3", "2", "0"]) == 1
     for result in ("skipped", "failure", "cancelled", ""):
         for i in range(len(SHARDS)):
             assert ended([*passed[:i], result, *passed[i + 1:]], counts) == 1, (result, i)
@@ -290,15 +290,15 @@ def test_the_gate_script_of_shards_that_run_everywhere_passes_no_skip_on_any_eve
 
 def test_the_gate_script_passes_only_a_whole_count_at_or_over_the_floor(tmp_path: Path) -> None:
     facts = facts_module()
-    assert _gate_script(facts, ["10", "10", "5", "3", "2"]) == 0
-    assert _gate_script(facts, ["0", "0", "0", "0", "30"]) == 0
-    assert _gate_script(facts, ["10", "10", "5", "3", "1"]) == 1
-    assert _gate_script(facts, ["10", "10", "5", "3", "2"], ["success", "success", "success", "success", "failure"]) == 1
+    assert _gate_script(facts, ["10", "10", "4", "3", "2", "1"]) == 0
+    assert _gate_script(facts, ["0", "0", "0", "0", "0", "30"]) == 0
+    assert _gate_script(facts, ["10", "10", "4", "3", "2", "0"]) == 1
+    assert _gate_script(facts, ["10", "10", "4", "3", "2", "1"], [*["success"] * 5, "failure"]) == 1
     marker = tmp_path / "ran"
     for bad in ["", " ", "x", "12a", "-5", "+5", "1e3", " 30", "30 ", "30\n", "5\n25", "030", "0x1f", "1" * 10,
                 f"a[$(touch {marker})]", f"$(touch {marker})", "COLLECTED_UNIT_1"]:
-        assert _gate_script(facts, ["10", "10", "5", "5", bad]) == 1, repr(bad)
-        assert _gate_script(facts, [bad, "10", "10", "5", "5"]) == 1, repr(bad)
+        assert _gate_script(facts, ["10", "10", "5", "3", "2", bad]) == 1, repr(bad)
+        assert _gate_script(facts, [bad, "10", "10", "5", "3", "2"]) == 1, repr(bad)
     assert not marker.exists()
 
 
@@ -329,15 +329,15 @@ def test_a_need_outside_the_shard_names_fails_the_check() -> None:
         errors = facts.gate_errors(_gated(ci, facts, [*SHARDS, name], **jobs))
         assert errors == [f"ci.yml: the policy job needs {name}; the jobs it needs are the unit test shards, named"
                           " unit-1, unit-2 and so on, one result variable each"], name
-    assert facts.gate_errors(_gated(ci, facts, [*SHARDS, "unit-6"], **{"unit-6": ci["jobs"][SHARDS[0]]})) == []
+    assert facts.gate_errors(_gated(ci, facts, [*SHARDS, "unit-7"], **{"unit-7": ci["jobs"][SHARDS[0]]})) == []
 
 
 def test_a_need_that_is_no_job_fails_the_check() -> None:
     ci = workflows.load(CI)
     facts = facts_module()
-    missing = "ci.yml: the policy job needs unit-6, which is not a job in ci.yml"
-    assert facts.gate_errors(_gated(ci, facts, [*SHARDS, "unit-6"])) == [missing]
-    assert facts.gate_errors(_gated(ci, facts, [*SHARDS, "unit-6"], **{"unit-6": None})) == [missing]
+    missing = "ci.yml: the policy job needs unit-7, which is not a job in ci.yml"
+    assert facts.gate_errors(_gated(ci, facts, [*SHARDS, "unit-7"])) == [missing]
+    assert facts.gate_errors(_gated(ci, facts, [*SHARDS, "unit-7"], **{"unit-7": None})) == [missing]
 
 
 def test_needs_written_as_one_string_are_read() -> None:

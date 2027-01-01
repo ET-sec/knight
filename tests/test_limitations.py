@@ -697,7 +697,7 @@ def test_the_recorded_advisor_attacks_are_written_down_as_a_proposal_with_what_t
         assert phrase in suite, f"the ai lane page's head does not say {phrase!r}"
     in_run_order(suite, "the ai lane page's head")
     # The suite runs in the unit test shards, which the required policy check gates on.
-    assert "runs in the unit test shards (`unit-1` to `unit-5`) that the required `policy` check gates on" in suite, "the ai lane page does not name the jobs the suite runs in"
+    assert "runs in the unit test shards (`unit-1` to `unit-6`) that the required `policy` check gates on" in suite, "the ai lane page does not name the jobs the suite runs in"
     assert "runs in the required check" not in suite
     readme = (ROOT / "evals" / "advisor" / "README.md").read_text()
     table = readme.split("## What is in it", 1)[1].split("## The cases", 1)[0]
@@ -2602,7 +2602,7 @@ def test_the_pages_that_give_the_shard_rule_say_it_holds_on_a_pull_request() -> 
         assert "fails unless each one passed, on a pull request as on every other run" in said, page
         assert "skip" not in said and "debut" not in said, page
     checks = agents.split("## Checks before every commit", 1)[1].split("```", 1)[0]
-    assert "the unit tests in five shard jobs" in checks and "before every push" in checks, checks
+    assert "the unit tests in six shard jobs" in checks and "before every push" in checks, checks
     docstring = (ROOT / "scripts" / "facts.py").read_text().split('"""', 2)[1]
     ruleset = " ".join(docstring.split("--ruleset", 1)[1].split("scripts/check_repo.py", 1)[0].split())
     assert "on a pull request as on every other run" in ruleset and "skipped" not in ruleset, ruleset
@@ -2616,7 +2616,7 @@ def test_known_gaps_names_a_run_of_ci_by_hand_on_a_pull_requests_branch(monkeypa
     stands while the guard still takes such a run."""
     gap, effect, closed = _row_with(_gap_rows(), "by hand on a pull request's branch")
     for phrase in ("`workflow_dispatch`", "that branch's own `ci.yml`", "head commit", "main's rules never judged",
-                   "`policy`, `repo-checks`, `secrets`, `workflow-audit`, `lab`, `lab-2`, `lab-3`, `lab-4`, `lab-5`, `lab-6`, `lab-7`, `lab-8` and the unit test shards `unit-1` to `unit-5`",
+                   "`policy`, `repo-checks`, `secrets`, `workflow-audit`, `lab`, `lab-2`, `lab-3`, `lab-4`, `lab-5`, `lab-6`, `lab-7`, `lab-8` and the unit test shards `unit-1` to `unit-6`",
                    "`scripts/guard_checks.py` `_legitimate`", "whatever its event", "write access",
                    "for `main` only", "docs/maintenance.md"):
         assert phrase in effect, phrase

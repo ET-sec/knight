@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [unit-1, unit-2, unit-3, unit-4, unit-5]
+        shard: [unit-1, unit-2, unit-3, unit-4, unit-5, unit-6]
     steps:
       # Knight reads a tool's output on macOS inside the system's own sandbox, and its tests ask that sandbox for real. A
       # machine that cannot start it ends here, before any install.
