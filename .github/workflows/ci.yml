@@ -594,6 +594,7 @@ jobs:
           tests/injection/test_channels.py
           tests/injection/test_pipeline.py
           tests/live/test_broker_live.py
+          tests/live/test_confirm_live.py
           tests/test_addresses.py
           tests/test_advisor_channels.py
           tests/test_agent_scan_image.py
@@ -2238,6 +2239,7 @@ jobs:
           tests/test_plan.py
           tests/test_m3_exit.py
           tests/live/test_broker_live.py
+          tests/live/test_confirm_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a

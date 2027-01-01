@@ -143,6 +143,8 @@ install_seconds = 720.0
 # The average of four runs on 2026-12-31: 251 s in 53011171344, 266 in 53019647002, 344 and 319 in two tries of 53044221926.
 "tests/test_m3_exit.py" = 295.0
 "tests/live/test_broker_live.py" = 26.355
+# Projected: one small build on a base the job holds, and five runs of a second or two, each behind a guard of its own.
+"tests/live/test_confirm_live.py" = 90.0
 
 # The seventh lab job. Its set-up is a projection, lab-6's own, replaced with the measured number after its first run.
 [lab-7]
@@ -202,6 +204,7 @@ install_seconds = 320
 "tests/live/test_witness_live.py" = ["nmap"]
 "tests/live/test_ipv6_live.py" = ["naabu", "nmap"]
 "tests/live/test_broker_live.py" = ["nmap"]
+"tests/live/test_confirm_live.py" = ["nmap"]
 "tests/live/test_joust_live.py" = ["nmap", "zap"]
 "tests/test_wrapper_live.py" = ["nmap"]
 "tests/live/test_tools_install_live.py" = ["every"]
