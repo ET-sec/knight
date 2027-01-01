@@ -36,8 +36,8 @@ from test_run_egress import exchanged
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests" / "fixtures"
 TARGET, PORT, ADDRESS = "juice-shop.lab.test", 3000, "172.18.0.2"
-# The rate is above the default of 50 a second: nuclei sends its whole list ten times here, once in the scan and again in the fresh
-# calls that judge its matches, some four minutes each at the default.
+# The rate is above the default of 50 a second: nuclei sends its whole list once here, some two minutes at the default, and again three
+# times for a match that its short fresh calls do not name.
 LIMITS = {"requests_per_second_per_target": 300, "loop_turns_max": 12, "loop_calls_max": 400, "loop_tool_seconds_max": 200_000, "loop_requests_max": 1_000_000}
 
 live = pytest.mark.skipif(

@@ -1886,6 +1886,17 @@ def nuclei_plain():
     return parse.nuclei_jsonl_v1(nuclei_ended())
 
 
+def test_a_check_that_matched_on_a_refusal_is_not_said_to_be_untested_behind_it():
+    """A call by ids is done when its check matched on the refusal (run.nuclei_filed), and the line said that nothing behind the block was tested."""
+    from knight import report
+
+    data = {"lane": "infra", "tool": "nuclei", "profile": "detect"}
+    body = {"nuclei_requests": {"asked": 1, "unanswered": 0, "answers": {"403": 1}}, "nuclei_matches": []}
+    assert "not tested behind the block" in report._not_plain(body, data)
+    said = report._not_plain(body | {"nuclei_matches": [{"template": "grafana-detect"}]}, data)
+    assert said and "not tested behind the block" not in said
+
+
 # Section 7 names every done nuclei call whose target left a request unanswered, in both tiers, with
 # its counts, so such a target never reads as clean. Failed before: the counts stood in the run record alone.
 def test_section_7_names_a_target_that_left_some_checks_unanswered_as_not_fully_tested(verified, home):

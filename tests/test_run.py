@@ -30720,6 +30720,23 @@ def test_a_nuclei_call_the_target_turned_away_is_never_done(verified, home, dock
     assert (result.nuclei_matches is not None) is matched
 
 
+# A check for a login prompt matches on its 401, and one for a closed panel on its 403. Asked by its id it gets that answer and no other.
+@needs_opa
+@pytest.mark.parametrize("code", ["401", "403", "500"])
+@pytest.mark.parametrize("matched", [False, True], ids=["no-match", "match"])
+def test_a_nuclei_call_by_ids_whose_check_matched_on_a_refusal_is_done(verified, home, docker, code, matched):
+    """Failed before: the call was filed as turned away with the match in hand, so three fresh calls of such a finding never confirmed it."""
+    asked = nuclei_list.requests(nuclei_list.picked("detect", "knight-agent-flowise"))
+    docker.stdout = nuclei_prints((NUCLEI_FIXTURES / "detect-flowise.jsonl").read_bytes().splitlines(keepends=True)[0] if matched else b"",
+                                  picked=1, reached=1, asked=asked, codes={code: asked})
+    result = run.execute(NUCLEI_DETECT | {"inputs": NUCLEI_DETECT["inputs"] | {"checks": "knight-agent-flowise"}}, verified[0], verified[2])
+    if not matched:
+        assert result.status == "failed" and result.failure_class == failure.TARGET_CAUSED, result.reasons
+        return
+    assert result.status == "done" and result.failure_class is None and result.reasons == [run.NUCLEI_REFUSAL_MATCHED], result.reasons
+    assert [m["template"] for m in result.nuclei_matches if m["template"]] == ["knight-agent-flowise"]
+
+
 @needs_opa
 @pytest.mark.parametrize(("said", "words"), [
     ({"codes": None}, "not whole: what the target answered is not known"), ({"firewall": True}, "not whole: nuclei guesses that a firewall gave some of the replies"),

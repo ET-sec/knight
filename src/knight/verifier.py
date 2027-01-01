@@ -157,7 +157,7 @@ from typing import Any
 from knight import (approval, audit, authorize, batch, credential, daemons, decision, dispatch, failure, findings, gate, keystore, lab, notes,
                     parse, paths, profile, records, run, scope, toolkey, tools)
 from knight import plan as plans
-from knight.verify import access, ai, web  # noqa: F401  # access: the swap judge findings runs, kept reachable as verifier.access
+from knight.verify import access, ai, infra, web  # noqa: F401  # access: the swap judge findings runs, kept reachable as verifier.access
 
 # A request as a replay call resends it: scheme, port, method, path and the host the finding was seen on.
 Key = tuple[str, int, str, str, str]
@@ -299,6 +299,13 @@ class Group:
         """The address family its calls name, the one every finding of the group was last seen over (plan), or None."""
         part = _shape(findings.lane_row(self.findings[0].get("lane"), f"finding {self.findings[0]['id']}"), self.findings[0])
         return part.family(self.findings[0]) if part.family is not None else None
+
+    @property
+    def widens(self) -> bool:
+        """Whether three wider calls may follow its own, when those name none of its findings (`_wider`): only for a set such calls could drop
+        a finding of."""
+        part = _shape(findings.lane_row(self.findings[0].get("lane"), f"finding {self.findings[0]['id']}"), self.findings[0])
+        return part.wider is not None and not self.wide and self.source[1] in infra.DROPS
 
     @property
     def exploit(self) -> bool:

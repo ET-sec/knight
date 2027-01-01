@@ -4608,7 +4608,8 @@ def _verify_findings(args: argparse.Namespace) -> int:
         return campaign.VERIFY_DONE
     if args.dry_run:
         for n, g in enumerate(report.groups, 1):
-            print(f"call {n} {g.key[2]} {t(g.url)}{' over IPv6' if g.family == 6 else ''}  covers {len(g.findings)}: {' '.join(f['id'] for f in g.findings)}")
+            print(f"call {n} {g.key[2]} {t(g.url)}{' over IPv6' if g.family == 6 else ''}  covers {len(g.findings)}: {' '.join(f['id'] for f in g.findings)}"
+                  f"{'; three longer calls may follow before a finding is dropped' if g.widens else ''}")
         for line in _judged_lines(report):
             print(line)
     for f, why in report.skipped:

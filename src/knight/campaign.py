@@ -755,7 +755,7 @@ def rules_exhausted(entries: list[dict[str, Any]], *, public_key: Path | None = 
     does), as the goal child reads it: a rule set that planned before that fact landed has not planned since. The
     loop then makes one more pass, which the budgets bound. A call the gate
     refused before it started reopens nothing. A replay call that finished reopens it whatever its verdict was, an
-    inconclusive one too; the verify step leaves a finding out after INCONCLUSIVE_TIMES inconclusive verdicts, so one
+    inconclusive one too; the verify step leaves a finding out after INCONCLUSIVE_TIMES inconclusive verdicts but for ASKS_ON's, so one
     that stays inconclusive stops holding the pass open.
     """
     plans = _pass(entries)
@@ -1112,11 +1112,14 @@ VERIFY_DONE, VERIFY_UNSETTLED, VERIFY_HALTED, VERIFY_HELD = 0, 1, 3, 6
 # many inconclusive verdicts since the loop started leave a finding out until a person replays it by hand. Copies,
 # each held equal to its source by a test: the verdict kind that leaves a finding as it was (sarif.INCONCLUSIVE), the
 # most replay calls a group makes (verify.web.SENDS, one send each, the first with one control send), and the shape
-# of a finding id Knight mints (profile.FINDING_ID).
+# of a finding id Knight mints (profile.FINDING_ID). A verdict of three short nuclei calls that did not name their finding
+# (verify.infra.SMALL) is no such verdict: it asks for the longer calls, and counted it could keep them from ever being made.
 VERIFY = "verify"
 SIZE_SECONDS = 300
 INCONCLUSIVE_TIMES = 2
 INCONCLUSIVE = "finding_replay_inconclusive"
+ASKS_ON = ("none of the three fresh nuclei calls names the template, and they asked for the matched templates alone, which may confirm a finding "
+           "and never drop it: three calls with the finding's whole list come next, in this knight verify or the next one")
 REPLAY_CALLS = 3
 FINDING_ID = re.compile(r"F-[0-9a-f]{24}")
 # A copy of images.BUILD_SECONDS: the longest one image build may take. A run builds or checks a call's image before
@@ -2177,7 +2180,7 @@ class Supervisor:
         since = current.started["seq"] if current is not None else 0
         seen: dict[str, int] = {}
         for e in entries:
-            if e["seq"] > since and e.get("kind") == INCONCLUSIVE and isinstance(_data(e).get("finding"), str):
+            if e["seq"] > since and e.get("kind") == INCONCLUSIVE and isinstance(_data(e).get("finding"), str) and _data(e).get("reason") != ASKS_ON:
                 seen[_data(e)["finding"]] = seen.get(_data(e)["finding"], 0) + 1
         out = sorted(f for f, n in seen.items() if n >= INCONCLUSIVE_TIMES)
         kept = [([f for f in ids if f not in out], calls, seconds) for ids, calls, seconds in groups]

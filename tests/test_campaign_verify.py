@@ -174,9 +174,9 @@ def test_a_dry_run_the_supervisor_cannot_bound_by_its_own_count_reserves_and_run
 
 def test_the_copied_verify_constants_are_their_sources():
     from knight import profile, sarif
-    from knight.verify import web
+    from knight.verify import infra, web
 
-    assert campaign.INCONCLUSIVE == sarif.INCONCLUSIVE and campaign.REPLAY_CALLS == web.SENDS
+    assert campaign.INCONCLUSIVE == sarif.INCONCLUSIVE and campaign.REPLAY_CALLS == web.SENDS and campaign.ASKS_ON == infra.SMALL
     assert campaign.FINDING_ID.pattern == profile.FINDING_ID.pattern
 
 
@@ -280,6 +280,17 @@ def test_one_inconclusive_verdict_or_two_before_the_loop_started_leave_a_finding
     real = [a for a in children.started if a[0] == "verify" and "--dry-run" not in a][0]
     assert [real[n + 1] for n, a in enumerate(real) if a == "--finding"] == [FA]
     assert "inconclusive" not in loop_entries("loop_turn_end")[0]["data"]["verify"]
+
+
+@pytest.mark.parametrize(("reasons", "asked"), [(["other", "small"], True), (["small", "other"], True), (["small", "small"], True), (["other", "other"], False)])
+def test_a_miss_of_short_nuclei_calls_is_no_verdict_that_leaves_a_finding_to_a_person(tmp_path, keys, reasons, asked):  # noqa: F811
+    """Failed before: one verdict of any kind and then the short calls' miss left the finding out, and the long calls it asked for never came."""
+    path = loop_scope(tmp_path, keys, block=CHECK, loop_turns_max=2)
+    words = {"small": campaign.ASKS_ON, "other": "some but not all"}
+    children = Verifying(land={0: lambda: [audit.append(ENGAGEMENT, campaign.INCONCLUSIVE, {"finding": FA, "reason": words[r]}) for r in reasons]})
+    run_loop(path, keys, children)
+    real = [a for a in children.started if a[0] == "verify" and "--dry-run" not in a][:1]
+    assert (FA in [child[n + 1] for child in real for n, a in enumerate(child) if a == "--finding"]) is asked
 
 
 def test_a_verify_child_killed_by_a_signal_is_a_failed_step(tmp_path, keys):  # noqa: F811
