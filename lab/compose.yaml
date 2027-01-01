@@ -8,7 +8,7 @@ name: knight-lab
 
 services:
   juice-shop:
-    image: bkimminich/juice-shop:v20.4.0@sha256:9bbaecc41791f00b002bc65931cc5ff355fbdb941fa72b06558c18dace43197b
+    image: bkimminich/juice-shop:v20.5.0@sha256:c9fee339f833aafdcd7da115c9b99409f2766de5e2882f0267838efafbfedd09
     networks:
       lab:
         aliases: [juice-shop.lab.test]
@@ -1060,7 +1060,7 @@ services:
     # Grafana 8.2.6, inside the range of CVE-2021-43798 (Common Vulnerabilities and Exposures), 8.0.0-beta1 to 8.3.0:
     # kev-verify's target. Its admin password is off Grafana's default, so default-logins finds nothing here: that
     # set's control.
-    image: grafana/grafana:8.2.6@sha256:1b1e4d15793790d628008086fca2e420eba8bdffdf0cafc9e35abe9e1579752c
+    image: grafana/grafana:13.4.1@sha256:5733544633c2af3000acf7cb689848aaa9a87f8562d15e3f27b3f0f1341263a7
     networks:
       lab:
         aliases: [grafana-kev.lab.test]
@@ -1090,7 +1090,7 @@ services:
     profiles: [infra]
     # Grafana 8.2.7, the 8.2 line's fix for CVE-2021-43798, with Grafana's default admin login: default-logins' target,
     # and kev-verify finds nothing here: that set's control.
-    image: grafana/grafana:8.2.7@sha256:7b09d835de16a9cc2bb392ddfd10561e477f6580c3c39564394e691a675b6a56
+    image: grafana/grafana:13.4.1@sha256:5733544633c2af3000acf7cb689848aaa9a87f8562d15e3f27b3f0f1341263a7
     networks:
       lab:
         aliases: [grafana-login.lab.test]
@@ -1122,7 +1122,7 @@ services:
     # its entrypoint chowns and drops through gosu, which needs capabilities. Set by its environment alone: NODENAME or
     # COUCHDB_ERLANG_COOKIE would make the entrypoint write vm.args or the cookie file, which the read-only root
     # refuses, so ERL_FLAGS, which erlexec reads, names the node and the cookie. The image will not start with no admin.
-    image: couchdb:3.2.1@sha256:37a7a9aab050c8c376b012d9c52da58e2c94d221b0eb5567edb88d8ceca096ee
+    image: couchdb:3.5.4@sha256:5f8a06dd9abc87a90bebd86aee882d402314d68ebc3149b916f82677d63ade8e
     user: "5984:5984"
     networks:
       lab:
