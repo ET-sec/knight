@@ -134,6 +134,11 @@ def _no_core() -> None:
         raise KeystoreError(f"core dumps could not be switched off ({exc}), so no root is unwrapped") from exc
 
 
+def no_core() -> None:
+    """_no_core for a caller outside this module that is about to hold a secret of its own (accounts.open_cloud)."""
+    _no_core()
+
+
 def _read_private(path: Path) -> bytes:
     """The bytes of an owner-only regular file, never through a link. FileNotFoundError when it is missing."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)

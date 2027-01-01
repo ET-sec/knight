@@ -30,7 +30,7 @@ import queue_rows
 from knight import (accounts, approval, audit, cli, close, commit, commitsvc, credential, decision, dispatch, eventlog, graph, keystore,
                     knightd, parse, paths, queuestore, records, run, scope, signer, vmstamp)
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
-from test_scope import ADMIN, CUSTOMER, accounts_doc
+from test_scope import ADMIN, CLOUD_READER, CUSTOMER, accounts_doc
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGAGEMENT, OTHER = "lab-001", "lab-002"
@@ -256,15 +256,39 @@ def test_a_close_that_cannot_write_the_mark_says_so_beside_the_step(two, keys, g
     assert f"served engagement {ENGAGEMENT}" in str(vmstamp.refusal(generation, "re-1", OTHER))
 
 
-def test_close_ends_with_the_cloud_keys_a_person_has_to_end_at_the_provider(two, keys, tmp_path, monkeypatch, capsys):
-    # The step is read from the audit chain close keeps, after the store that held the key is gone, and it is the last line, so
-    # whoever stops at the question has read every other step.
-    monkeypatch.setattr(cli.accounts, "cloud_keys_given", lambda engagement, verified: [("gh-reader", "github", 1)] if not records.engagement_dir(engagement).exists() else [])
+@pytest.mark.parametrize("purged", [True, False], ids=["purged", "the store's purge failed"])
+def test_close_ends_with_every_cloud_key_the_chain_names_whatever_the_closing_scope_lists(home, tmp_path, keys, idle_daemons, monkeypatch, capsys, purged):
+    """Failed before: the keys were looked for by the closing scope's accounts, so one of an account a later scope dropped, or gave
+    another handle, was never named; and the line said that Knight's copy was deleted when it was not."""
     path = tmp_path / f"{ENGAGEMENT}.yaml"
-    assert cli.main(["engagement", "close", ENGAGEMENT, "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1])]) == 0
+
+    def signs(*entries):
+        path.write_text(yaml.safe_dump(accounts_doc(*entries)))
+        scope.sign(path, keys[0])
+        return scope.verify(path, keys[1])
+
+    def given(verified):
+        accounts.add(ENGAGEMENT, "gh-reader", bytearray(b"ghp" + b"_" + secrets.token_hex(18).encode()), verified, kind="cloud_token")
+
+    listed = signs(CLOUD_READER)
+    scanned(ENGAGEMENT, listed)
+    given(listed)
+    given(listed)
+    given(signs(dict(CLOUD_READER, credential_ref="gh-second-key")))
+    signs(CUSTOMER)
+    halted(ENGAGEMENT)
+    records.forget()
+    if not purged:
+        def cut(engagement):
+            raise OSError("the disk went away")
+
+        monkeypatch.setattr(close, "PURGES", tuple((name, cut if name == "sealed store" else purge) for name, purge in close.PURGES))
+    assert cli.main(["engagement", "close", ENGAGEMENT, "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1])]) == (0 if purged else 1)
     lines = capsys.readouterr().out.splitlines()
-    assert lines[-1] == "by hand: rotate or delete the key given for account gh-reader at github: close deleted Knight's copy, and a key lives on there"
-    assert "close cannot reach:" in lines
+    copy = "close deleted Knight's copy" if purged else "Knight's copy may still be on this machine, see NOT purged above"
+    assert lines[-2:] == [f"by hand: rotate or delete {these} at github; {copy}, and a key lives on at its provider until it is ended there"
+                          for these in ("all 2 keys kept under the handle gh-reader-key", "the key kept under the handle gh-second-key")]
+    assert "close cannot reach:" in lines[:-2]
 
 
 def test_the_close_record_names_the_engagement_event_log_among_what_close_cannot_reach(two, keys, home):
