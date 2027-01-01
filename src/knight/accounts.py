@@ -692,6 +692,22 @@ def resolve(engagement: str, account_id: str, verified_scope: dict[str, Any], ki
             secret[:] = bytes(len(secret))
 
 
+def cloud_keys_given(engagement: str, verified_scope: dict[str, Any]) -> list[tuple[str, str, int]]:
+    """The id and the provider of each cloud_token account of the verified scope the audit chain says Knight was ever given a key
+    for, and how many keys: one removed or replaced since counts too, as removing Knight's copy ends no key at the provider. An
+    account a later scope dropped is not among them, since the chain names its sealed file and no provider."""
+    added = [e["data"] for e in audit.entries(engagement) if e.get("kind") == TOOL_KEY_ENTRY and isinstance(e.get("data"), dict)
+             and e["data"].get("op") == "added"]
+    listed = verified_scope.get("accounts")
+    found = []
+    for entry in listed if isinstance(listed, list) else []:
+        if isinstance(entry, dict) and kind_of(entry) == CLOUD_TOKEN:
+            keys = {d.get("key_id") for d in added if d.get("source") == f"{PREFIX}{entry.get('credential_ref')}"}
+            if keys:
+                found.append((str(entry.get("id")), str(entry.get("provider")), len(keys)))
+    return found
+
+
 def cloud_row(verified_scope: dict[str, Any], subject: Any) -> dict[str, Any] | None:
     """The one row of the verified scope's cloud_subjects whose id is `subject`, compared in lower case as the gate compares
     it, or None: no such row, more than one, a subject that is no text, or rows that are no list."""

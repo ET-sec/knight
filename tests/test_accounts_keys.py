@@ -1258,6 +1258,37 @@ def test_account_key_add_on_a_terminal_asks_for_a_cloud_providers_token(signed_c
     assert leaked(secret, out, err) == []
 
 
+def test_a_cloud_key_knight_was_ever_given_is_named_until_its_provider_ends_it(signed_cloud, monkeypatch, capsys):
+    """Failed before: close said nothing of a cloud key, whose life goes on at the provider after Knight's copy is gone."""
+    def said() -> str:
+        capsys.readouterr()
+        cli._cloud_keys_to_end(ENGAGEMENT, verified)
+        return capsys.readouterr().out
+
+    verified = signed_cloud[2]
+    monkeypatch.setattr(sys, "stdin", _Stdin(tty=False))
+    accounts.add(ENGAGEMENT, "customer", bytearray(canary()), verified)
+    assert accounts.cloud_keys_given(ENGAGEMENT, verified) == [] and said() == ""
+    first, second = provider_token(), provider_token()
+    accounts.add(ENGAGEMENT, "gh-reader", bytearray(first), verified, kind="cloud_token")
+    assert accounts.cloud_keys_given(ENGAGEMENT, verified) == [("gh-reader", "github", 1)]
+    # With no terminal nothing is asked, and the step is printed.
+    monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("asked with no terminal"))
+    assert said() == "by hand: rotate or delete the key given for account gh-reader at github: close deleted Knight's copy, and a key lives on there\n"
+    # A key replaced and one removed each live on at the provider, so both are counted. On a terminal a yes alone leaves the step out.
+    accounts.add(ENGAGEMENT, "gh-reader", bytearray(second), verified, kind="cloud_token")
+    accounts.remove(ENGAGEMENT, "gh-reader", verified)
+    assert accounts.cloud_keys_given(ENGAGEMENT, verified) == [("gh-reader", "github", 2)]
+    monkeypatch.setattr(sys, "stdin", _Stdin(tty=True))
+    step = "by hand: rotate or delete all 2 keys given for account gh-reader at github: close deleted Knight's copy, and a key lives on there\n"
+    asked = []
+    for answer, left in (("yes", ""), ("", step), ("no", step)):
+        monkeypatch.setattr("builtins.input", lambda prompt, answer=answer: asked.append(prompt) or answer)
+        assert said() == left, answer
+    assert asked == ["Are all 2 keys given for account gh-reader rotated or deleted at github? [y/N] "] * 3
+    assert leaked(first, step, *asked) == leaked(second, step, *asked) == []
+
+
 # Real passwords hold the characters an API key may not, and many are short. Failed before: the store
 # held a test account's secret to the API key's rule, 16 bytes and none of these.
 @pytest.mark.parametrize("char", KEPT_BYTES)
