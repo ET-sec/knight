@@ -108,6 +108,10 @@ class CredentialError(Exception):
     """The run credential has expired or been revoked."""
 
 
+class CredentialExpired(CredentialError):
+    """The run credential ran out, and nothing revoked it."""
+
+
 class _Transient(Exception):
     """One renewal attempt failed on Knight's own infrastructure; renew records it and tries again."""
 
@@ -274,7 +278,20 @@ class RunCredential:
             self.revoke("outside the engagement window")
             raise CredentialError("run credential revoked: outside the engagement window")
         if _now() > self.expires:
-            raise CredentialError("run credential expired")
+            raise CredentialExpired("run credential expired")
+
+    def may_start(self) -> None:
+        """check() for a call a worker is about to start, with one renewal first when the credential only ran out.
+
+        The renewer waits on the monotonic clock, which stands still while the machine sleeps, and the credential's life is counted by
+        the wall clock. So for up to RENEW_EVERY after a long sleep the credential is out though nothing is wrong, and every call left
+        in the queue was refused within that time. The renewal here is the renewer's own and asks everything that one asks. check() is
+        asked again after it, so no call starts on a credential that was not renewed, and one that was revoked is never renewed."""
+        try:
+            self.check()
+        except CredentialExpired:
+            self.renew()
+            self.check()
 
     def stopped(self) -> str | None:
         """Why no call may start now, or None; for checks that must not raise."""

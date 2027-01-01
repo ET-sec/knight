@@ -3391,3 +3391,57 @@ def test_cloud_audit_calls_with_made_up_targets_share_their_subjects_slot(tracke
     results = dispatch.execute_many(calls, listed, Path("x"), workers=3, per_target=1)
     assert tracker.peak == 1
     assert {r.call["target"] for r in results} == {"api.github.com"}
+
+
+OPEN = {"engagement": "lab-001", "halted": False, "window": {"start": "2026-01-01T00:00:00Z", "end": "2099-01-01T00:00:00Z"}}
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    """Lets the first call a run executes put the wall clock on by 20 minutes, as a machine that slept does, with the monotonic clock the
+    renewer waits on where it was. `sleeps.then` is run once in that sleep; `sleeps.ran` holds the calls that were started."""
+    import types
+    from datetime import UTC, datetime, timedelta
+
+    world = types.SimpleNamespace(slept=timedelta(0), ran=[], then=lambda: None)
+    monkeypatch.setattr(credential, "_now", lambda: datetime.now(UTC) + world.slept)
+
+    def execute(c, *args, **kwargs):
+        world.ran.append(c["target"])
+        if not world.slept:
+            world.slept = timedelta(minutes=20)
+            world.then()
+        return run.Result("done", dict(c))
+
+    monkeypatch.setattr(run, "execute", execute)
+    return world
+
+
+def test_a_sleep_longer_than_the_run_credentials_life_does_not_refuse_the_rest_of_the_run(home, sleeps):
+    """Every call left in the queue was refused as "run credential expired" until the renewer's next turn, and a refusal takes no time."""
+    results = dispatch.execute_many([call(f"h{n}.lab.test", n) for n in range(3)], OPEN, Path("x"), workers=1)
+    assert [(r.status, r.reasons) for r in results] == [("done", [])] * 3
+    # One renewal for the two calls behind the sleep, through the chain as every renewal is.
+    assert [e["kind"] for e in audit.read("lab-001") if e["kind"].startswith("credential_")] == ["credential_issue", "credential_renew"]
+
+
+@pytest.mark.parametrize("what, says", [("halt", "run credential revoked: engagement halted"), ("scope", "run credential revoked: scope no longer verifies: another hand signed it"),
+                                        ("window", "run credential revoked: outside the engagement window")])
+def test_a_renewal_after_a_sleep_that_fails_refuses_the_rest_of_the_run(home, idle_daemons, sleeps, what, says):
+    """The renewal asks what every renewal asks, so what ended the engagement while the machine slept still ends the run."""
+    from datetime import UTC, datetime, timedelta
+
+    signed = dict(OPEN)
+    if what == "window":
+        signed["window"] = {**OPEN["window"], "end": (datetime.now(UTC) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+    def recheck():
+        if what == "scope" and sleeps.slept:
+            raise scope.ScopeError("another hand signed it")
+        return signed
+
+    if what == "halt":
+        sleeps.then = lambda: audit.halt("lab-001", "drill", "tester")
+    first, *rest = dispatch.execute_many([call(f"h{n}.lab.test", n) for n in range(3)], signed, Path("x"), workers=1, recheck=recheck)
+    assert first.status == "done" and [(r.status, r.reasons) for r in rest] == [("refused", [says])] * 2
+    assert sleeps.ran == ["h0.lab.test"] and not [e for e in audit.read("lab-001") if e["kind"] == "credential_renew"]

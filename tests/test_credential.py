@@ -54,6 +54,31 @@ def test_an_expired_credential_starts_nothing(home, monkeypatch):
         c.check()
 
 
+def test_a_credential_that_only_ran_out_is_renewed_once_before_a_call_starts(home, monkeypatch):
+    c = cred()
+    c.may_start()
+    assert kinds() == ["credential_issue"]  # nothing is renewed while it holds
+    later = credential._now() + timedelta(minutes=16)
+    monkeypatch.setattr(credential, "_now", lambda: later)
+    c.may_start()
+    c.may_start()
+    assert kinds() == ["credential_issue", "credential_renew"]
+
+
+def test_a_credential_whose_renewal_gives_nothing_starts_no_call(home, monkeypatch):
+    # An ended run's renewal stops waiting and revokes nothing, so the credential stays out, and the call is refused for that.
+    c = cred()
+    later = credential._now() + timedelta(minutes=16)
+    monkeypatch.setattr(credential, "_now", lambda: later)
+    monkeypatch.setattr(c, "renew", lambda: False)
+    with pytest.raises(credential.CredentialExpired, match="run credential expired"):
+        c.may_start()
+    c.revoke("the owner's record was deleted")
+    monkeypatch.setattr(c, "renew", lambda: pytest.fail("a revoked credential was renewed"))
+    with pytest.raises(credential.CredentialError, match="revoked: the owner's record was deleted"):
+        c.may_start()
+
+
 def test_a_halt_revokes_at_once(home):
     c = cred()
     audit.halt("lab-001", "drill", "tester")

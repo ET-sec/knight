@@ -702,7 +702,7 @@ def execute_many(
             in_force = verified_scope
             if cred is not None:
                 try:
-                    cred.check()
+                    cred.may_start()
                     if recheck is not None:
                         in_force = cred.in_force()
                         given["scope_moved"] = functools.partial(cred.moved, in_force)
