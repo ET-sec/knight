@@ -67,7 +67,7 @@ from typing import Any, NoReturn
 
 import getpass
 
-from knight import __version__, accounts, accountsource, anchor, approval, artifacts, audit, authorize, batch, binding, buckets, callback, campaign, ci, commit, commitsvc, control, coverage, daemons, deadman, decide, decision, defender, demo, dispatch, dnsnames, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, layout, loot, notes, observe, onekey, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, screen, services, supply, tokens, toolkey, tools, verifier
+from knight import __version__, accounts, accountsource, anchor, approval, artifacts, audit, authorize, batch, binding, buckets, callback, campaign, ci, commit, commitsvc, control, coverage, credential, daemons, deadman, decide, decision, defender, demo, dispatch, dnsnames, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, layout, loot, notes, observe, onekey, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, screen, services, supply, tokens, toolkey, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -1517,6 +1517,17 @@ def _reads_again(args: argparse.Namespace, prover: authorize.Prover, expected: s
     return prover.recheck(read)
 
 
+def _moved_alone(args: argparse.Namespace, expected: str | None, judged: dict[str, Any]) -> tuple[str, bool] | None:
+    """For one call alone, which has no run credential to ask (credential.RunCredential.moved): why it must not start under the scope
+    `judged` it was checked with, asked once what it needs is ready, since an image can take half an hour to build. The scope file is
+    verified again and must say the same: one that no longer verifies, or cannot be read, starts nothing either."""
+    try:
+        now = _verify_expected(Path(args.scope), Path(args.pub), expected)
+    except (scope.ScopeError, audit.AuditError, OSError) as exc:
+        return f"the scope was read again before the call started, and it does not hold: {exc}", True
+    return None if scope.canonical_bytes(now) == scope.canonical_bytes(judged) else (credential.SCOPE_MOVED, False)
+
+
 # What a call --heed-pause handed back prints, in run and verify alike.
 HEED_HELD = "not started: knight pause holds this engagement"
 
@@ -1650,6 +1661,7 @@ def _run(args: argparse.Namespace) -> int:
         batch_doc=batch_doc,
         prover=prover,
         reader=None if args.dry_run else run.replay_reader([call], str(verified.get("engagement", ""))),
+        scope_moved=None if args.dry_run else lambda: _moved_alone(args, expected, verified),
     )
     if result.status == "dry_run":
         # The call with its argument hash and exec_sha256, the two hashes `knight approve` signs.

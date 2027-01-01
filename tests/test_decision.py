@@ -1634,3 +1634,66 @@ def test_a_port_a_finished_call_asked_is_never_said_to_be_one_no_rule_took(lane,
     job = {"lane": lane, "tool": tool, "target": "a.lab.test", "inputs": {"port": 2222}}
     assert decision.passed_over({**recorded, "done": [job]}) == []
     assert decision.passed_over({**recorded, "done": [{**job, "inputs": {"port": 22}}]}) == [{"target": "a.lab.test", "ports": [2222]}]
+
+
+def _alone(tmp_path, keys, monkeypatch, meanwhile, *options) -> tuple[int, dict, list]:
+    """One `knight run --call` whose first image takes its time: `meanwhile(path)` happens to the scope file while it is built. Gives the
+    exit, the data of the call's entry and the docker commands of the tool's own run."""
+    import json
+
+    from knight import run
+
+    path, call = signed(tmp_path, keys), tmp_path / "alone.json"
+    call.write_text(json.dumps({"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "inputs": {"port_profile": "top100"}}))
+    built: list[str] = []
+
+    def build(folder, root=None, **_):
+        built.append(folder)
+        if len(built) == 1:
+            meanwhile(path)
+        return f"knight-{folder}:test"
+
+    monkeypatch.setattr(run.images, "ensure", build)
+    code = cli.main(["run", "--scope", str(path), "--pub", str(keys[1]), "--call", str(call), *options])
+    assert built, "no image was asked for"
+    return code, [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"][-1], [e for e in audit.read("lab-001") if e["kind"] == "call_started"]
+
+
+def _signs_again(keys, **changes):
+    def again(path):
+        doc = yaml.safe_load(path.read_text())
+        doc["scope"].update(changes)
+        path.write_text(yaml.safe_dump(doc))
+        scope.sign(path, keys[0])
+    return again
+
+
+def test_one_call_alone_whose_scope_stays_runs(home, docker, keys, tmp_path, monkeypatch):
+    for n, meanwhile in enumerate((lambda path: None, _signs_again(keys))):
+        # Signed anew with the same content, it is the same scope.
+        code, entry, started = _alone(tmp_path, keys, monkeypatch, meanwhile)
+        assert (code, entry["status"], len(started)) == (0, "done", n + 1), entry
+
+
+def test_one_call_alone_does_not_scan_a_machine_taken_out_while_its_image_was_built(home, docker, keys, tmp_path, monkeypatch):
+    from knight import credential
+
+    out = _signs_again(keys, targets=["other.lab.test"], excluded=["juice-shop.lab.test"], resolved={"juice-shop.lab.test": ["172.18.0.2"]})
+    code, entry, started = _alone(tmp_path, keys, monkeypatch, out)
+    assert (code, entry["status"], entry["reasons"], started) == (2, "refused", [credential.SCOPE_MOVED], [])
+
+
+@pytest.mark.parametrize("meanwhile, says", [
+    (lambda path: path.write_text(path.read_text().replace("juice-shop.lab.test", "other.lab.test")), "signature"),
+    (lambda path: path.unlink(), "scope.yaml"),
+], ids=["edited-and-not-signed", "gone"])
+def test_one_call_alone_whose_scope_no_longer_verifies_does_not_start(home, docker, keys, tmp_path, monkeypatch, meanwhile, says):
+    code, entry, started = _alone(tmp_path, keys, monkeypatch, meanwhile)
+    assert (code, entry["status"], started) == (2, "refused", [])
+    assert entry["reasons"][0].startswith("the scope was read again before the call started, and it does not hold: ") and says in entry["reasons"][0], entry
+
+
+def test_one_call_alone_held_to_an_expected_scope_does_not_start_under_another(home, docker, keys, tmp_path, monkeypatch):
+    expected = decision.scope_sha256(scope.verify(signed(tmp_path, keys), keys[1]))
+    code, entry, started = _alone(tmp_path, keys, monkeypatch, _signs_again(keys, targets=["juice-shop.lab.test", "other.lab.test"]), "--expect-scope", expected)
+    assert (code, entry["status"], started) == (2, "refused", []) and "--expect-scope" in entry["reasons"][0], entry
