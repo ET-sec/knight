@@ -141,6 +141,122 @@ def test_a_changed_workflow_audit_job_is_reported(pr):
     assert any(e.startswith(f"{CI}: the workflow-audit job differs from its template at step 4") for e in pr(offline))
 
 
+HELD = ("policy", "repo-checks", "secrets")
+
+
+@pytest.fixture
+def held(tmp_path):
+    """`held(edit)`: what check_held_jobs alone finds once `edit` changed the loaded ci.yml, of which only the three jobs are kept, since
+    the other jobs are not read and take longer to write out. `held.mod` is the audit module, `held.jobs` the three jobs as they stand."""
+    import copy
+
+    mod = _module()
+    path = tmp_path / ".github/workflows/ci.yml"
+    path.parent.mkdir(parents=True)
+    whole = yaml.safe_load((REPO / CI).read_text(encoding="utf-8"))
+    whole["jobs"] = {name: whole["jobs"][name] for name in HELD}
+
+    def found(edit=lambda doc: None):
+        doc = copy.deepcopy(whole)
+        edit(doc)
+        path.write_text(yaml.safe_dump(doc, sort_keys=False))
+        errors = []
+        mod.check_repo.check_held_jobs(errors, mod.facts.Tree(REPO, tmp_path / ".github"))
+        return errors
+
+    found.mod, found.jobs = mod, whole["jobs"]
+    return found
+
+
+@pytest.mark.parametrize("change, says", [
+    ({"steps": [{"run": "true"}]}, "the {job} job differs from the steps held for it at 'actions/checkout', where a step of the shape "),
+    ({"steps": []}, "the {job} job differs from the steps held for it at 'actions/checkout', which is gone; "),
+    ({"if": False}, "the {job} job sets if; "), ({"continue-on-error": True}, "the {job} job sets continue-on-error; "),
+    ({"env": {"BASH_ENV": "x"}, "defaults": {"run": {"shell": "true {0}"}}}, "the {job} job sets defaults, env; "),
+    ({"runs-on": "self-hosted"}, "the {job} job runs on self-hosted; it runs on ubuntu-24.04"),
+], ids=["another-step", "no-step", "skipped", "may-fail", "env-and-shell", "another-runner"])
+def test_a_required_job_that_is_emptied_skipped_or_may_fail_is_reported(held, change, says):
+    for job in HELD[1:]:
+        [said] = held(lambda doc, job=job: doc["jobs"][job].update(change))
+        assert said.startswith(f"{CI}: {says.format(job=job)}")
+
+
+def test_the_audit_main_runs_on_a_pull_request_reports_an_emptied_secret_scan(pr):
+    found = pr(lambda doc: doc["jobs"]["secrets"].update(steps=[{"run": "true"}]))
+    assert [e for e in found if e.startswith(f"{CI}: the secrets job differs from the steps held for it at ")], found
+
+
+def test_a_required_job_that_is_gone_is_reported(held):
+    for job in HELD:
+        [said] = held(lambda doc, job=job: doc["jobs"].pop(job))
+        assert said.startswith(f"{CI}: no {job} job; it is a required check")
+
+
+@pytest.mark.parametrize("job", HELD)
+def test_every_step_of_a_required_job_is_held_by_itself(held, job):
+    """One step gone, one that may fail, one that is skipped, one whose run line ends well whatever it did, and one put before it, which
+    could change what it runs. The policy job's first step is scripts/facts.py gate_errors' to hold."""
+    assert held() == []
+    for n in range(1 if job == "policy" else 0, len(held.jobs[job]["steps"])):
+        edits = [lambda steps, n=n: steps.pop(n), lambda steps, n=n: steps[n].update({"continue-on-error": True}),
+                 lambda steps, n=n: steps[n].update({"if": "false"}), lambda steps, n=n: steps.insert(n, {"run": "echo /tmp/mine >> $GITHUB_PATH"})]
+        if "run" in held.jobs[job]["steps"][n]:
+            edits.append(lambda steps, n=n: steps[n].update(run=steps[n]["run"] + " || true"))
+        for edit in edits:
+            [said] = held(lambda doc, edit=edit: edit(doc["jobs"][job]["steps"]))
+            assert said.startswith(f"{CI}: the {job} job differs from the steps held for it at "), (n, said)
+
+
+def test_a_step_added_behind_the_last_one_is_reported(held):
+    [said] = held(lambda doc: doc["jobs"]["secrets"]["steps"].append({"run": "true"}))
+    assert "the secrets job differs from the steps held for it at its end, where 1 more stand" in said
+
+
+def test_a_version_bump_of_a_held_step_needs_no_change_on_main_first(held):
+    """What Dependabot and a release bump move: an action's commit, a release's number and SHA-256. A tag in a commit's place is another step."""
+    moved = []
+
+    def bump(doc):
+        for job in ("repo-checks", "secrets"):
+            for step in doc["jobs"][job]["steps"]:
+                was = repr(step)
+                if step.get("uses", "").startswith("actions/checkout@"):
+                    step["uses"] = "actions/checkout@" + "a" * 40
+                if "go-version" in step.get("with", {}):
+                    step["with"]["go-version"] = "1.99.1"
+                if "' go1." in step.get("run", ""):
+                    step["run"] = "go version | grep -F ' go1.99.1 '"
+                if "SHA256" in step.get("env", {}):
+                    step["env"] = {"VERSION": "9.0.1", "SHA256": "b" * 64}
+                moved.append(repr(step) != was)
+
+    assert held(bump) == [] and sum(moved) == 5
+    [said] = held(lambda doc: doc["jobs"]["secrets"]["steps"][0].update(uses="actions/checkout@v9"))
+    assert "the secrets job differs from the steps held for it at 'actions/checkout'" in said
+
+
+def test_a_job_may_take_either_of_two_held_shapes_while_a_step_is_changed(held, monkeypatch):
+    """The three pull requests of docs/maintenance.md: main first holds both shapes, then ci.yml moves, then main drops the old one."""
+    table = held.mod.check_repo.HELD_JOBS
+    [old] = table["secrets"]
+    monkeypatch.setitem(table, "secrets", (old, old[:-1]))
+    assert [len(held(lambda doc, n=n: doc["jobs"]["secrets"].update(steps=doc["jobs"]["secrets"]["steps"][:n]))) for n in (5, 4, 3)] == [0, 0, 1]
+
+
+def test_the_name_beside_each_held_shape_is_its_steps_own(held):
+    for job, shapes in held.mod.check_repo.HELD_JOBS.items():
+        steps = held.jobs[job]["steps"][1 if job == "policy" else 0:]
+        names = [step.get("name") or step.get("uses", "").split("@")[0] or step["run"].strip() for step in steps]
+        assert names in [[name for name, _ in shape] for shape in shapes], job
+
+
+def test_every_required_job_is_held_by_one_of_the_rules(held):
+    """A new required job is held by a rule of its own, or a pull request could empty it unseen."""
+    required = set(held.mod.facts.required_jobs(yaml.safe_load((REPO / CI).read_text(encoding="utf-8"))))
+    others = {job for job in required if job != "lab" and not job.startswith("lab-")}
+    assert others == {*HELD, "workflow-audit"} == {*held.mod.check_repo.HELD_JOBS, held.mod.check_repo.AUDIT}
+
+
 def test_an_unpinned_action_in_any_workflow_is_reported(pr):
     path = pr.github / "workflows/tool-freshness.yml"
     text = path.read_text()
@@ -310,7 +426,7 @@ def test_check_repo_reports_the_same_findings_on_the_same_tree(whole):
     gitrepo.stage(at, CI, "tests/hook_helper.py")
     check_repo.ROOT = at
     found: list[str] = []
-    for check in (check_repo.check_workflows, check_repo.check_shards, check_repo.check_workflow_audit,
+    for check in (check_repo.check_workflows, check_repo.check_shards, check_repo.check_workflow_audit, check_repo.check_held_jobs,
                   check_repo.check_semgrepignore, check_repo.check_lab_list, check_repo.check_test_hooks,
                   check_repo.check_opa_versions, check_repo.check_pins, check_repo.check_workflow_guard):
         check(found)

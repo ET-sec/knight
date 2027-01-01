@@ -3761,9 +3761,9 @@ def check_files(errors: list[str], at: str, files: object) -> str | None:
     return kind
 
 
-# The workflow rules below (check_workflows, check_lab_list, check_shards, check_workflow_audit, check_test_hooks,
-# check_semgrepignore, check_opa_versions, check_pins and check_workflow_guard) read the files of `tree`, by default
-# this repository.
+# The workflow rules below (check_workflows, check_lab_list, check_shards, check_workflow_audit, check_held_jobs,
+# check_test_hooks, check_semgrepignore, check_opa_versions, check_pins and check_workflow_guard) read the files of `tree`, by
+# default this repository.
 # scripts/audit_workflows.py calls the same functions on a tree kept apart, such as a pull request's, so the rules
 # have one source.
 
@@ -4884,6 +4884,164 @@ def check_workflow_audit(errors: list[str], tree: facts.Tree | None = None) -> N
                       " of .github but workflow-guard.yml, which check_workflow_guard holds byte for byte, fails on a"
                       " file it cannot parse and has no fallback to --offline"
                       " (scripts/check_repo.py AUDIT_JOB)")
+
+
+# The steps of the three other required jobs that are no lab job, each by its name, else its action, else its run line, and by the
+# SHA-256 of its shape (_step_shape). GitHub shows a job whose steps were emptied, softened or taken out as green, and a skipped
+# one as passed, so without this a pull request could leave the secret scan, the repository's checks or the gate's tests unrun and
+# still show every check green. The policy job's first step is not here: scripts/facts.py gate_errors holds it and the
+# job's keys, since its text follows the shards. A job equals one of its shapes whole, in this order, with nothing
+# beside it, since an added step could change what a later one runs through $GITHUB_PATH or $GITHUB_ENV. A structural change takes
+# the three pull requests docs/maintenance.md names: the first adds the new shape beside the old one, the last takes the old one out.
+HELD_RUNNER = "ubuntu-24.04"
+HELD_KEYS = frozenset({"runs-on", "timeout-minutes", "steps"})
+HELD_JOBS: dict[str, tuple[tuple[tuple[str, str], ...], ...]] = {
+    "policy": ((
+        ("actions/checkout",
+         "e4f12197d63f0bbe6058c7b2f80a2285c3ec397a3439cac8654a0dab3aa3746b"),
+        ("open-policy-agent/setup-opa",
+         "db2e5f7d0e92e7d7346d6bdfdf6554a1d771ccc011921203c0199471abe4d9fc"),
+        ("Check the OPA binary against the SHA-256 src/knight/opa.py pins",
+         "b6936a13239b12c81fe3ce4f0656860f114193f83640cd001edb0681fa59b162"),
+        ("Policy tests against the real catalog and the example scope",
+         "006c00cdf6fa435cf9bb9a468c0098d06c254f9d393e48d8dd03d730538bded5"),
+        ("The locked policy tests pass with the files the gate loads and an empty environment",
+         "41948076eb9f5351a577b56a65a128c4edff12ce205cb558f8617cd187ef3e39"),
+        ("The example scope loads at data.scope and allows a verified lab call",
+         "88e2d8181875fe7a25e062587afbce666f6bf3b84980b1daa6005a4721330d38"),
+        ("Every line of the gate is covered by a test",
+         "569ad74fded1b3fa78044cf683b9bf8a9c924ebb6cabb45a861d24abfe127265"),
+        ("The gate and the property tests' batch rules pass OPA's strict checks",
+         "d14e1439b027fd90cf199a5b97decb9b98c450c6280d294151bbb3edf1a80ee4"),
+        ("actions/setup-python",
+         "6c4906c4b0d1b5dfb7a99e8e9cb6f06ff3779beefff60bbd01ba2ea68f59058a"),
+        ("Start the clock for the knight demo step, before the pip install of requirements-dev.txt",
+         "bf438a63c94ef00111d495766e6d4ca2f1ae9581548947451978718198045107"),
+        ("pip install --require-hashes -r requirements-dev.txt",
+         "4fdea59a5a8b4c563a91a7d9ba7672a2b52bae00aaa8d3435b2ca57c20eb36f5"),
+        ("Ruff lint",
+         "494faa5bcbc7abd3dd4ec4998efe04b05011283318232c2ef1e3eb3b19f98bf8"),
+        ("Strict typing of the security modules",
+         "86ba4063765c75df2b658f740f9c29aabc6026d2b2ee8e3bdb317fdaff94c7e7"),
+        ("knight demo writes both signed report tiers and metrics.json within 900 seconds of the clock step",
+         "6e449caa948ed2b5f1df85115ba3847aa9f362939d315adebae0d49fd3d2bfb0"),
+        ("Every command of the quickstart guide is one Knight's parser takes, with the lab its only target, and none runs",
+         "670f3dcb1771f0da2f795fbfbfe98f3f01421b912fbc80069dcad4376c37ae96"),
+        ("Install Semgrep in an environment of its own (version and hashes pinned)",
+         "9f8bbbc9006270174f7790b5b7b8fca9f17a7c597b6d61229bf3f3138310e47b"),
+        ("Knight's Semgrep rules catch their planted cases, then find nothing in the tree",
+         "ac0bc3ca7395790da71e6e2f4182f5a1fe82fd4c833b4d894daac72104302848"),
+        ("Install a root-owned anchor with the printed command, then read it as an unprivileged user",
+         "407433ee2ea677da77503803a8eed5365fbeb58d4e43285715b7fa7bee05ad81"),
+    ),),
+    "repo-checks": ((
+        ("actions/checkout",
+         "e4f12197d63f0bbe6058c7b2f80a2285c3ec397a3439cac8654a0dab3aa3746b"),
+        ("actions/setup-python",
+         "6c4906c4b0d1b5dfb7a99e8e9cb6f06ff3779beefff60bbd01ba2ea68f59058a"),
+        ("pip install --require-hashes -r scripts/requirements.txt",
+         "45f4db32cf6c3dc192d76b588c7e4355db1064b15e3db22bc3f6c5c3c86320c2"),
+        ("Docs, catalog, scope schema and workflow pin checks",
+         "cdec7a636a4efbbba9155e953694315d325f9477daeb37e3bddf26a401913b2c"),
+        ("actions/setup-go",
+         "84bae91dcf7647a0db3c4b59fa1abbfcd749bb355002e92c9c8683062886e79e"),
+        ("The Go release on the path is the pinned one",
+         "98c64b3021f8a633d372d107904a8f36176af581cf8b56ee96f2d8d73a7a289c"),
+        ("Vet the wrapper",
+         "3c50a542aa67c575bc4ae69c8c58922bc8935be9f07546488faed068111a062a"),
+        ("Race tests of the wrapper, including every golden frame vector under tests/fixtures/frames/",
+         "35ab55e4ba37507e8017b88db259faf8b09155f509eb1bfbedf630a7c9265316"),
+        ("Fuzz the frame codec for 30 seconds",
+         "d6bed9a7359c9fb74b04f24e9737ab8dd13dfe6245877adcc0a0b17aa0cb07ac"),
+        ("Fuzz the control reader for 15 seconds",
+         "931fc0142c31a7bbac597c80d7b33056a3fb19ebf52865b2ade6d950b8237c66"),
+        ("No wrapper file uses cgo",
+         "6d9ea24d3e48132d45fd9b7a894b23a060fa9946083bae8c0317216b31f287fc"),
+        ("Vulnerability scan of the wrapper",
+         "3f7495b735258b0bd233cc69a90ebaa5e77570d1d2610c0aa3a16393c58a0c03"),
+        ("Static builds of the wrapper for linux amd64 and arm64",
+         "26a28c7030a2615b4d9f4414128a7e860b501bb6eff825cb248c4d7e5572b3f7"),
+        ("Vet nuclei's template screen",
+         "8edc67870564f756f026b51da842cd313e0df7b7d29c4a665210ffc26bef3d75"),
+        ("Race tests of nuclei's template screen, every case of its rules",
+         "f13116815b9567aa2bab8bac771366b86f0262e2c7010c9bbeb6140493366f12"),
+    ),),
+    "secrets": ((
+        ("actions/checkout",
+         "41956d81893aa829043c1a1a3a6329ca15da52f61e101eec479e1fff48a483e8"),
+        ("No pull request changes a locked policy test and the rule it covers together",
+         "832625c114d1b1b1b20b4618881f2382a8c68a062827e9fd364bb2facd083b8d"),
+        ("Install gitleaks (version and checksum pinned)",
+         "21e92adec9243ae56f8e664eb5939cf1054d8c8bd64e29c43343921e8404f588"),
+        ("Scan full history for secrets",
+         "26dd48d3892d556a5abf874bb1d7472cc3d403f86486a50f8eb5036268620acf"),
+        ("Scan this branch's commit messages for secrets",
+         "7580e5d09580d389a7028be2dedae66bf2368e325a5048504b651bfd2947de94"),
+    ),),
+}
+# What a version bump changes in a step, left out of its shape: the commit an action is pinned to (check_workflows wants one, and
+# the workflow-audit job asks GitHub whose it is), a release's SHA-256 and number, and the Python setup-python installs.
+SHAPE_COMMIT = re.compile(r'(?<=@)[0-9a-f]{40}(?=")')
+SHAPE_SHA256 = re.compile(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])")
+SHAPE_PYTHON = re.compile(r'(?<="python-version": ")[0-9]+\.[0-9]+(?=")')
+SHAPE_VERSION = re.compile(r"(?<![0-9.])[0-9]+\.[0-9]+\.[0-9]+(?![0-9.])")
+
+
+def _step_shape(step: object) -> str:
+    """The SHA-256 of a step's keys and values as sorted JSON, each version in them replaced by a word; "" for a step JSON cannot write."""
+    try:
+        text = json.dumps(step, sort_keys=True)
+    except (TypeError, ValueError):
+        return ""
+    for pattern, word in ((SHAPE_COMMIT, "<commit>"), (SHAPE_SHA256, "<sha256>"), (SHAPE_PYTHON, "<python>"), (SHAPE_VERSION, "<version>")):
+        text = pattern.sub(word, text)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def check_held_jobs(errors: list[str], tree: facts.Tree | None = None) -> None:
+    """Each job of HELD_JOBS is there, runs whenever ci.yml does, may not fail unseen, and has exactly the steps of one of its shapes."""
+    tree = tree or facts.Tree(ROOT)
+    if CI not in tree.names():
+        errors.append(f"{CI}: missing or not tracked; its {', '.join(HELD_JOBS)} jobs are required checks")
+        return
+    try:
+        ci = facts.load_yaml(tree.read(CI), CI)
+    except facts.FactError as exc:
+        errors.append(str(exc))
+        return
+    jobs = ci.get("jobs") if isinstance(ci, dict) else None
+    for name, shapes in HELD_JOBS.items():
+        job = jobs.get(name) if isinstance(jobs, dict) else None
+        if not isinstance(job, dict):
+            errors.append(f"{CI}: no {name} job; it is a required check, and GitHub would wait for it or take another's in its place")
+            continue
+        steps = job["steps"] if isinstance(job.get("steps"), list) else []
+        if name == facts.GATE:
+            steps = steps[1:]  # gate_errors holds the first step and every key of the job
+        else:
+            # An if can skip the job, which GitHub counts as passed; continue-on-error passes a red one; env, defaults, a container
+            # or a matrix change what its steps run; and a runner by another name is another machine.
+            extra = sorted(str(key) for key in set(job) - HELD_KEYS)
+            if extra:
+                errors.append(f"{CI}: the {name} job sets {', '.join(extra)}; it has only runs-on, timeout-minutes and steps, so nothing"
+                              " around its steps skips them or changes what they run")
+            if job.get("runs-on") != HELD_RUNNER:
+                errors.append(f"{CI}: the {name} job runs on {job.get('runs-on')}; it runs on {HELD_RUNNER}")
+        have = [_step_shape(step) for step in steps]
+        if have not in [[shape for _, shape in want] for want in shapes]:
+            errors.append(f"{CI}: the {name} job differs from the steps held for it at {_held_difference(have, shapes[-1])}; it is a required"
+                          " check, and a step that is gone, softened or added could leave its work undone and the check green"
+                          " (scripts/check_repo.py HELD_JOBS; docs/maintenance.md says how a step is changed)")
+
+
+def _held_difference(have: list[str], want: tuple[tuple[str, str], ...]) -> str:
+    """Where the shapes `have` first differ from `want`, in words: the step held there, and the shape that stands there now."""
+    for i, (name, shape) in enumerate(want):
+        if i >= len(have):
+            return f"{name!r}, which is gone"
+        if have[i] != shape:
+            return f"{name!r}, where a step of the shape {have[i] or 'no JSON can write'} stands"
+    return f"its end, where {len(have) - len(want)} more stand"
 
 
 # The workflow GitHub runs from main on every pull request (CI from main), held byte for byte.
@@ -9683,6 +9841,7 @@ def run(args: argparse.Namespace) -> int:
     check_test_isolation(errors)
     check_stale_slices(errors)
     check_workflow_audit(errors)
+    check_held_jobs(errors)
     check_workflow_guard(errors)
     check_semgrepignore(errors)
     check_release_list(errors)

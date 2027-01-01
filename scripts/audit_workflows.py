@@ -12,6 +12,8 @@ the repository's own .github, called here as they are, so they have one source:
   module is in exactly one shard, and, through scripts/facts.py gate_errors, the policy job's gate step, its floor,
   its job keys and the workflow's permissions;
 - check_workflow_audit: the workflow-audit job equals AUDIT_JOB, and no zizmor config file is kept;
+- check_held_jobs: the policy, repo-checks and secrets jobs have exactly the steps HELD_JOBS holds, whatever versions they
+  name, and the last two no key that skips them or lets them fail;
 - check_semgrepignore: no .semgrepignore file is kept;
 - scripts/facts.py other_workflow_errors: no other workflow takes a required check's name, writes checks or
   statuses, or leaves its permissions unset;
@@ -72,6 +74,7 @@ def audit_tree(tree: facts.Tree) -> list[str]:
     check_repo.check_shards(errors, tree)
     check_repo.check_test_hooks(errors, tree)
     check_repo.check_workflow_audit(errors, tree)
+    check_repo.check_held_jobs(errors, tree)
     check_repo.check_workflow_guard(errors, tree)
     check_repo.check_semgrepignore(errors, tree)
     check_repo.check_opa_versions(errors, tree)
