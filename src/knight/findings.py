@@ -619,7 +619,9 @@ class Verifying:
     finished, from that call's result (the parse names the recording the capture made); and `signs`, when set, names the
     calls that each carry a signed approval, which makes the group signed only. `names`, when set, gives what each call
     names beside its target (the cloud row's: the account, since the provider's host is one for all of them). `apart`, when set, gives one more word findings
-    must share to be asked by one group's calls."""
+    must share to be asked by one group's calls. `together`, when set, gives the inputs the group's calls take from all of
+    its findings and not from the lowest alone, and whether they are the wider calls. `wider`, when set, says whether the finding's newest
+    verdict asks for those: its first calls may confirm it and never drop it (the infra row's). Until then `apart` parts nothing of such a row."""
 
     lane: str
     calls: int
@@ -642,6 +644,8 @@ class Verifying:
     names: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     family: Callable[[dict[str, Any]], int | None] | None = None
     apart: Callable[[dict[str, Any]], str] | None = None
+    together: Callable[[list[dict[str, Any]], bool], dict[str, Any]] | None = None
+    wider: Callable[[dict[str, Any], Iterable[dict[str, Any]]], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -8258,7 +8262,13 @@ def _infra_judge(f: dict[str, Any], bodies: list[dict[str, Any]]) -> infra.Verdi
         rows, count = body.get("nuclei_matches") or [], body.get("nuclei_requests")
         filtered = isinstance(count, dict) and count.get("one_page") is True and isinstance(rows, list)
         lists.append([row for row in rows if not (isinstance(row, Mapping) and parse.nuclei_summary(row))] if filtered else rows)
-    return infra.judge(f, lists, same_address=same, whole=all(_infra_whole(f, body) for body in bodies))
+    return infra.judge(f, lists, same_address=same, whole=all(_infra_whole(f, body) for body in bodies), small=any(_infra_small(body) for body in bodies))
+
+
+def _infra_small(body: dict[str, Any]) -> bool:
+    """Whether a nuclei call asked for templates by their ids, and not for one of the picks by severity."""
+    checks = ((body.get("call") or {}).get("inputs") or {}).get("checks", nuclei_list.CHECKS[0])
+    return not isinstance(checks, str) or nuclei_list.by_id(checks)
 
 
 def _infra_whole(f: dict[str, Any], body: dict[str, Any]) -> bool:
@@ -8267,7 +8277,9 @@ def _infra_whole(f: dict[str, Any], body: dict[str, Any]) -> bool:
     nothing of the finding, however whole it ran, and one whose count or pick cannot be read was not whole."""
     call, matches, count = body.get("call") or {}, body.get("nuclei_matches"), body.get("nuclei_requests")
     checks = (call.get("inputs") or {}).get("checks", nuclei_list.CHECKS[0])
-    if not isinstance(matches, list) or not isinstance(count, dict) or "picked" not in count or checks not in nuclei_list.CHECKS or call.get("profile") not in nuclei_list.sets():
+    if not isinstance(matches, list) or not isinstance(count, dict) or "picked" not in count or call.get("profile") not in nuclei_list.sets():
+        return False
+    if checks not in nuclei_list.CHECKS and not nuclei_list.takes(call["profile"], checks):
         return False
     port = (call.get("inputs") or {}).get("port")
     if (f.get("standards") or {}).get("template") not in nuclei_list.picked(call["profile"], checks, port):
@@ -8283,21 +8295,35 @@ def _infra_which(ordinal: int, of: int) -> str:
 
 
 def _infra_inputs(key: tuple[Any, ...], f: dict[str, Any], n: int) -> dict[str, Any]:
-    """Each fresh call asks the finding's origin the same set, at the same scheme and port, with no more of its templates than the finding
-    needs (infra.pick), all of which its source call ran."""
-    return {"scheme": key[0], "port": key[1], "checks": infra.pick(f)}
+    """Each fresh call asks the finding's origin the same set, at the same scheme and port; `_infra_together` says which templates."""
+    return {"scheme": key[0], "port": key[1]}
+
+
+def _infra_together(found: list[dict[str, Any]], wide: bool) -> dict[str, Any]:
+    """Which templates the group's calls ask: the matched ones of all its findings (infra.matched), or in the wider calls the whole pick of
+    their severity (infra.pick). The calls that found them ran every one of these."""
+    return {"checks": infra.pick(found[0]) if wide else infra.matched(found)}
+
+
+def _infra_wider(f: dict[str, Any], entries: Iterable[dict[str, Any]]) -> bool:
+    """Whether the newest verdict on `f` says that three calls for the matched templates did not name it (infra.SMALL) and nothing has reported it
+    since. A verdict of an older table asks nothing, so its finding begins with the small calls again."""
+    newest = max((e for e in entries if e.get("kind") in VERDICTS and isinstance(e.get("data"), dict) and e["data"].get("finding") == f["id"]),
+                 key=lambda e: e["seq"], default=None)
+    return (newest is not None and newest["kind"] == "finding_replay_inconclusive" and newest["data"].get("by") == VERIFIER
+            and (newest["data"].get("reason"), newest["data"].get("table_sha256")) == (infra.SMALL, infra.table().sha256)
+            and all(s["chain_seq"] < newest["seq"] for s in f["sources"]))
 
 
 def _infra_group(f: dict[str, Any]) -> tuple[str, int, str, str, str]:
     """The request key knight verify groups an infra finding by: its origin. The set is in the group already, as the profile
-    that found it (verifier.plan), and so is the pick (`_infra_apart`), so three calls judge every finding of that set and severity at
-    the origin."""
+    that found it (verifier.plan), so three calls for the matched templates judge every finding of that set at the origin."""
     loc = f["location"]
     return (loc["scheme"], loc["port"], loc["method"], INFRA_PATH, loc["host"])
 
 
 def _infra_apart(f: dict[str, Any]) -> str:
-    """Findings asked by other picks are asked apart, or a severe one would be asked with every light template of its set."""
+    """In the wider calls findings of other picks are asked apart, or a severe one would be asked with every light template of its set."""
     return infra.pick(f)
 
 
@@ -11148,7 +11174,7 @@ LANES: dict[str, Lane] = {
         verify=Verifying(lane="infra", calls=infra.CALLS, which=_infra_which, gave="match records", inputs=_infra_inputs, judge=_infra_judge,
                          inconclusive=_infra_inconclusive, table_sha256=_infra_table_sha256, entry=_infra_entry, cited=_infra_cited,
                          fresh=_infra_fresh, blocks=_infra_verify_blocks, target=_mcp_target, group=_infra_group,
-                         family=_infra_family, apart=_infra_apart),
+                         family=_infra_family, apart=_infra_apart, together=_infra_together, wider=_infra_wider),
         replay_by=_infra_replay_by,
     ),
     "identity": Lane(

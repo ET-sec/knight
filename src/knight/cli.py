@@ -343,10 +343,11 @@ def _anchor_init(args: argparse.Namespace) -> int:
 def _steps_shown(job: Any) -> str:
     """`  steps <word>` for each step list a call or a plan candidate carries, and `  pages <word>` for each typed page
     list a disguised crawl carries, in the one ASCII form its argv passes and its hashes bind
-    (profile.steps_word, profile.paths_word), and `  <name> <value>` for each of a sign-in walk's three job inputs, or "" for a job with none or one its profile refuses, which never runs. Each is
+    (profile.steps_word, profile.paths_word), and `  <name> <value>` for each of a sign-in walk's three job inputs and for which checks a nuclei call
+    runs, or "" for a job with none or one its profile refuses, which never runs. Each is
     bound by hash alone, so it is shown whole before anything is signed."""
     # A workflow's step list is shown as a browse job's is (profile.STEPS_TYPES).
-    return _typed_shown(job, (*profile.STEPS_TYPES, "paths", *profile.FLOW_TYPES))
+    return _typed_shown(job, (*profile.STEPS_TYPES, "paths", *profile.FLOW_TYPES, profile.NUCLEI_CHECKS))
 
 
 def _signed_shown(job: Any) -> str:

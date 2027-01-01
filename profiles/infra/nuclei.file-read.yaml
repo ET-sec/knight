@@ -22,8 +22,8 @@ egress_port: port
 inputs:
   scheme: {type: enum, values: [http, https], default: http}
   port: {type: port}
-  # Which of the set's templates run: all, or those that call themselves this severe and more.
-  checks: {type: enum, values: [all, low, medium, high, critical], default: all}
+  # Which of the set's templates run: all, or those that call themselves this severe and more, or the ids of some joined by commas.
+  checks: {type: nuclei_checks, values: [all, low, medium, high, critical], default: all}
 argv_by_profile:
   http: [nuclei, --set, file-read, --checks, "{inputs.checks}", --sum, "{nuclei.list}", --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, http, --rate, "{limits.requests_per_second_per_target}", --timeout, "10", --wall, "{timeout_seconds}"]
   https: [nuclei, --set, file-read, --checks, "{inputs.checks}", --sum, "{nuclei.list}", --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, https, --rate, "{limits.requests_per_second_per_target}", --timeout, "10", --wall, "{timeout_seconds}"]
@@ -52,7 +52,7 @@ evidence: [stdout_jsonl]
 # the URL matched at and of the curl command, never a URL, an extracted value or a payload.
 parser: nuclei_jsonl_v1
 # `knight plan --estimate` counts the requests of the templates a call picks, from the list itself (estimate.py). The floor here
-# is that of the smallest pick, the critical ones.
+# is that of the smallest call, one template that sends one request.
 estimate:
-  requests_at_least: {http: 19, https: 19}
-  more_when: more than the critical templates are picked
+  requests_at_least: {http: 1, https: 1}
+  more_when: more than one template is picked, or one that sends several requests

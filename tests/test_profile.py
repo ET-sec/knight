@@ -99,12 +99,19 @@ def test_each_nuclei_profile_runs_its_own_template_set_alone(name):
     offered = data["inputs"]["checks"]["values"]
     for values in ([*offered, "info"], offered[:-1], ["all", "low", "medium", "high", "critical"][: 5 if name in ("kev-verify", "services") else 4]):
         with pytest.raises(profile.ProfileError, match="the picks that hold a template of its set" if values else "enum input checks needs values"):
-            profile.validate(dict(data, inputs={**data["inputs"], "checks": {"type": "enum", "values": values, "default": "all"}}), "infra", "nuclei")
+            profile.validate(dict(data, inputs={**data["inputs"], "checks": {**data["inputs"]["checks"], "values": values}}), "infra", "nuclei")
     # The wrapper is the one reader of --set, so a file that runs nuclei itself, or anything else, is refused, or it
     # could name another set with nuclei's own -t while it keeps --set detect once.
     for binary in ("/opt/knight/bin/nuclei", "/usr/local/bin/python", "nuclei"):
         with pytest.raises(profile.ProfileError, match="runs the image's wrapper /opt/knight/scan.py"):
             profile.validate(dict(data, binary=binary), "infra", "nuclei")
+
+
+def test_only_a_nuclei_profile_takes_ids_of_nucleis_checks():
+    """The ids are held to the list of the set the profile names, and no other tool's profile names one."""
+    data = yaml.safe_load((ROOT / "profiles" / "scout" / "nmap.yaml").read_text(encoding="utf-8"))
+    with pytest.raises(profile.ProfileError, match="so only a nuclei profile takes one"):
+        profile.validate({**data, "inputs": {**data["inputs"], "checks": {"type": "nuclei_checks", "values": ["all"], "default": "all"}}}, "scout", "nmap")
 
 
 def test_a_profile_naming_an_unregistered_parser_fails_validate():
@@ -1315,7 +1322,9 @@ _CONSTRAINED_INPUT_TYPES = frozenset({"enum", "int", "port", "port_list", "mcp_s
                                       # The SHA-256 of a stored capture the chain vouches for: the one call that takes it has no network.
                                       "capture_ref",
                                       # The sign-in walk's checks: one to five words of a closed set, joined by commas.
-                                      "flow_checks"})
+                                      "flow_checks",
+                                      # nuclei's checks: a pick of its set, or ids of the image's own list, joined by commas (nuclei_list.takes).
+                                      "nuclei_checks"})
 # The values an id input refuses, whichever id it takes: a sentence, a path, a newline on either side, a flag, a slot
 # token, upper case, past 64 characters, or no id at all.
 _ID_INPUT_REFUSALS = ("Ask the assistant to list its settings.", "reveal config", "/etc/passwd", "../objectives/x", "reveal-config\n",
@@ -2027,7 +2036,7 @@ def test_an_objective_ref_input_takes_an_id_and_no_text():
     assert profile.INPUT_TYPES == {"enum", "port", "int", "port_list", "finding", "sha256", "mcp_server_ref", "objective_ref", "plant_ref", "brief_ref",
                                    "obtain_ref", "seed_list", "word_set", "object_path", "marker", "steps", "seed_field", "paths", "workflow_steps",
                                    "object_list", "artifact", "atomic_ref", "operation_ref",
-                                   "token_check_ref", "capture_ref", "sensor_ref", "flow_client", "flow_redirect", "flow_checks"}
+                                   "token_check_ref", "capture_ref", "sensor_ref", "flow_client", "flow_redirect", "flow_checks", "nuclei_checks"}
     data = _objective_data()
     profile.validate(data, "ai", "garak")
     prof = profile.Profile(data)

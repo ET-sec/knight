@@ -7541,7 +7541,7 @@ def nuclei_check(records: list[dict[str, Any]], profile: Any, checks: Any, port:
     """Refuse a nuclei call's matches unless the call ran one of the image's sets, its catalog profile's (nuclei_list.sets), and each match
     names a template the call picked, as the parser's in fixed words. A call of no set is refused even with no match, since its empty
     field would say a listed set ran and matched nothing; a match of a template outside the pick speaks for one the call never ran."""
-    if type(profile) is not str or profile not in nuclei_list.sets() or checks not in nuclei_list.CHECKS:
+    if type(profile) is not str or profile not in nuclei_list.sets() or not (checks in nuclei_list.CHECKS or nuclei_list.takes(profile, checks)):
         raise ParseError(f"{NUCLEI}: the call ran none of the image's template sets")
     allowed = nuclei_list.picked(profile, checks, port)
     if any(record.get("template") not in allowed for record in records if not nuclei_summary(record)):

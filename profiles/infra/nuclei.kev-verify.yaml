@@ -30,8 +30,8 @@ egress_port: port
 inputs:
   scheme: {type: enum, values: [http, https], default: http}
   port: {type: port}
-  # The set's one template calls itself high, so every word here picks it. critical would pick none, and is no value.
-  checks: {type: enum, values: [all, low, medium, high], default: all}
+  # The set's one template calls itself high, so every word here picks it, and so does its id. critical would pick none, and is no value.
+  checks: {type: nuclei_checks, values: [all, low, medium, high], default: all}
 argv_by_profile:
   http: [nuclei, --set, kev-verify, --checks, "{inputs.checks}", --sum, "{nuclei.list}", --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, http, --rate, "{limits.requests_per_second_per_target}", --timeout, "10", --wall, "{timeout_seconds}"]
   https: [nuclei, --set, kev-verify, --checks, "{inputs.checks}", --sum, "{nuclei.list}", --address, "{resolved_ip}", --target, "{target}", --port, "{inputs.port}", --scheme, https, --rate, "{limits.requests_per_second_per_target}", --timeout, "10", --wall, "{timeout_seconds}"]

@@ -66,7 +66,7 @@ To bump nuclei, run these inside the builder image:
 - It takes ten flags, each once: `--set`, `--checks`, `--sum`, `--address`, `--target`, `--port`, `--scheme`, `--rate`,
   `--timeout` and `--wall`, and refuses everything else with one fixed line, so no `-dast`, `-fuzz`, `-code`, `-headless` or
   other nuclei flag reaches nuclei from a call.
-- It picks the call's templates from `templates.lock` by their severity, works out the sum that names the pick and refuses a call
+- It picks the call's templates from `templates.lock` by their severity, or by their ids when the call lists some, works out the sum that names the pick and refuses a call
   whose `--sum` is another. It copies the picked files, each held to its SHA-256, and starts nuclei once over them all, with no
   shell. Templates that follow redirects run in a start of their own for each number of redirects. One that would follow a redirect to
   any host runs with `-fhr` and `-mr`, which hold it to the target's own host and port.

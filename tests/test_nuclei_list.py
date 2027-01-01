@@ -99,6 +99,35 @@ def test_each_pick_holds_the_one_above_it_and_has_a_sum_of_its_own():
             nuclei_list.picked("detect", wrong)
 
 
+def test_a_call_may_list_templates_by_their_ids_and_the_image_picks_the_same(scan):
+    """What a fresh call of knight verify asks. Failed before: the pick was a word of severity alone."""
+    for name in (name for name in profile.NUCLEI_SETS if name != nuclei_list.SERVICES):
+        ids = list(nuclei_list.sets()[name])
+        for some in (ids[:1], ids[-1:], list(reversed(ids[:3])), ids):
+            checks = ",".join(some)
+            same_pick(scan, name, checks, 3000)
+            assert set(nuclei_list.picked(name, checks)) == set(some) and nuclei_list.takes(name, checks) and nuclei_list.by_id(checks)
+            # In the list's order, whatever order the call names them in, so one pick has one sum.
+            assert list(nuclei_list.picked(name, checks)) == [id_ for id_ in ids if id_ in some]
+            # And as one argument of a command line, which Linux holds to 128 KiB, the whole set included.
+            assert len(checks) < 128 * 1024 and scan.IDS.fullmatch(checks)
+    assert not set(nuclei_list.CHECKS) & set(nuclei_list.every())
+
+
+def test_ids_the_set_does_not_hold_pick_nothing_in_knight_and_in_the_image(scan):
+    web, other = "grafana-detect", next(iter(nuclei_list.sets()["default-logins"]))
+    for name, checks in (("detect", "no-such-check"), ("detect", f"{web},no-such-check"), ("detect", f"{web},{web}"), ("detect", other), ("detect", f"{web},"),
+                         ("detect", f"{web}, knight-agent-ollama"), ("detect", "all,low"), ("detect", f"all,{web}"), ("services", "ftp-detect")):
+        assert not nuclei_list.takes(name, checks), (name, checks)
+        with pytest.raises(ValueError, match="nor ids of the set's templates, each once"):
+            nuclei_list.picked(name, checks, 21)
+        if name != "services":
+            with pytest.raises(scan.Refused):
+                scan.picked(scan.listed(name), checks, 3000)
+    for wrong in (None, 7, ["all"], "critical"):
+        assert not nuclei_list.takes("kev-verify", wrong), wrong
+
+
 def test_the_sum_moves_with_a_templates_bytes_its_id_and_its_place():
     pick = dict(list(nuclei_list.picked("detect", "critical").items())[:3])
     first = next(iter(pick))
@@ -107,28 +136,33 @@ def test_the_sum_moves_with_a_templates_bytes_its_id_and_its_place():
     assert len({nuclei_list.list_sum(p) for p in (pick, *changed)}) == 5
 
 
+TWO = "knight-agent-ollama,grafana-detect"
 SLOTS = {"resolved_ip": "172.18.0.2", "target": "grafana.lab.test", "limits.requests_per_second_per_target": "50"}
 
 
 def test_the_command_line_carries_the_sum_of_what_the_call_picked():
     prof = profile.load("infra", "nuclei", catalog_profile="detect")
-    for given, checks in (({}, "all"), ({"checks": "high"}, "high")):
+    for given, checks in (({}, "all"), ({"checks": "high"}, "high"), ({"checks": TWO}, TWO)):
         argv = prof.argv({"scheme": "http", "port": 3000} | given, SLOTS)
         assert argv[argv.index("--checks") + 1] == checks
         assert argv[argv.index("--sum") + 1] == nuclei_list.list_sum(nuclei_list.picked("detect", checks))
     # Neither a slot of the caller's nor an input can put another sum there.
     argv = prof.argv({"scheme": "http", "port": 3000}, SLOTS | {"nuclei.list": "0" * 64})
     assert argv[argv.index("--sum") + 1] == nuclei_list.list_sum(nuclei_list.picked("detect", "all"))
-    with pytest.raises(profile.ProfileError):
-        prof.argv({"scheme": "http", "port": 3000, "checks": "info"}, SLOTS)
+    for wrong in ("info", "grafana-detect,lab-canary-5d1c", "grafana-detect,grafana-detect", "", None):
+        with pytest.raises(profile.ProfileError, match="or ids of checks the set holds, each once") as refused:
+            prof.argv({"scheme": "http", "port": 3000, "checks": wrong}, SLOTS)
+        # Any text a caller wrote could stand there, so none of it is quoted.
+        assert "lab-canary" not in str(refused.value)
 
 
 @pytest.mark.parametrize(("change", "words"), [
     (lambda d: d["argv_by_profile"]["http"].remove("--sum"), "names --sum once"),
     (lambda d: d["argv_by_profile"]["https"].extend(["--sum", "{nuclei.list}"]), "names --sum once"),
     (lambda d: d["argv_by_profile"]["http"].__setitem__(d["argv_by_profile"]["http"].index("{inputs.checks}"), "all"), "names --checks once"),
-    (lambda d: d["inputs"]["checks"]["values"].remove("critical"), "profile is an enum of"),
-    (lambda d: d["inputs"]["checks"].update(default="high"), "profile is an enum of"),
+    (lambda d: d["inputs"]["checks"]["values"].remove("critical"), "profile is of type nuclei_checks with"),
+    (lambda d: d["inputs"]["checks"].update(default="high"), "profile is of type nuclei_checks with"),
+    (lambda d: d["inputs"]["checks"].update(type="enum"), "profile is of type nuclei_checks with"),
 ])
 def test_a_nuclei_profile_that_hides_what_it_picks_is_refused(change, words):
     data = yaml.safe_load((ROOT / "profiles/infra/nuclei.detect.yaml").read_text(encoding="utf-8"))

@@ -533,8 +533,9 @@ verification:
   # infra finding, judged by verify/infra.py. One row per set of the image's list
   # (verify/infra.py SETS), each the same rule for every template of the set: each call names the template, with the
   # finding's severity, which the parser already holds to the template's own word; a run is counted once
-  # however many of its requests matched. Three of three is reproduced; none of three is a drop only for the
-  # detect set, and only when each run was whole and every request nuclei sent in it got a plain answer, from the address the
+  # however many of its requests matched. Three of three is reproduced. The first three calls ask for the matched
+  # templates alone, and such calls drop nothing: none of three is a drop only for the
+  # detect set, and only when each run asked every template at least as severe as the finding's, was whole and every request nuclei sent in it got a plain answer, from the address the
   # finding was last seen at; anything else is inconclusive. A verdict rests on nuclei's word (derived), never on a reply Knight read. The part is hashed on its own with the version, so it
   # moves no other lane's verdict hash; verify/web.py's list of parts names it.
   infra:

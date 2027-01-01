@@ -145,9 +145,15 @@ def test_the_url_keeps_the_port_at_the_schemes_own_since_nuclei_reads_a_name_wit
     _given(timeout="61"),
     _given(wall="59"),
     _given(wall="86401"),
-    _given(checks="info"),
-    _given(checks="unknown"),
     _given(checks=""),
+    _given(checks="a,"),
+    _given(checks=",a"),
+    _given(checks="a,,b"),
+    _given(checks="a, b"),
+    _given(checks="a;b"),
+    _given(checks="-t"),
+    _given(checks="../a"),
+    _given(set="services", scheme="tcp", checks="a"),
     _given(sum="0" * 63),
     _given(sum="A" * 64),
     _given(sum="../../etc/passwd"),
@@ -491,6 +497,19 @@ def test_the_checks_pick_by_severity_that_word_and_up(image):
         assert _summary(lines)["picked"] == len(picks[checks])
     assert picks == {"all": {"info", "low", "medium", "high", "critical", "unknown"}, "low": {"low", "medium", "high", "critical"},
                      "medium": {"medium", "high", "critical"}, "high": {"high", "critical"}, "critical": {"critical"}}
+
+
+def test_a_call_that_lists_ids_runs_those_templates_and_no_other(image):
+    for name in ("a", "b", "c"):
+        image.add(name, severity="info")
+    for checks, want in (("b", {"b"}), ("c,a", {"a", "c"}), ("a,b,c", {"a", "b", "c"})):
+        image.starts.clear()
+        lines, _ = image.run(checks=checks)
+        assert {Path(file).stem for start in image.starts for file in start["files"]} == want and _summary(lines)["picked"] == len(want)
+    image.starts.clear()
+    for checks in ("a,x", "a,a", "info", "unknown"):
+        assert image.run(status=2, checks=checks, sum="0" * 64) == ([], "nuclei-run: refused: the checks name a template the set does not hold, or one twice\n"), checks
+    assert image.starts == []
 
 
 def test_a_call_approved_for_another_list_starts_nothing(image):

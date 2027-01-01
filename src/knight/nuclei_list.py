@@ -71,17 +71,41 @@ def every() -> dict[str, Template]:
 
 
 def picked(name: str, checks: str, port: int | None = None) -> dict[str, Template]:
-    """The templates a call of this set runs: every one, or those that call themselves at least as severe as `checks`; of the services set
-    those alone that are for the call's port, or for any. A call of that set with no port picks none, since nobody can say which it ran."""
+    """The templates a call of this set runs: every one, or those that call themselves at least as severe as `checks`, or those alone whose
+    ids it lists; of the services set those alone that are for the call's port, or for any. A call of that set with no port picks none, since
+    nobody can say which it ran."""
     held = sets()[name]
-    if checks not in CHECKS:
-        raise ValueError(f"checks is not one of {list(CHECKS)}")
+    if by_id(checks):
+        ids = checks.split(",")
+        found = {id_: one for id_, one in held.items() if id_ in set(ids)}
+        if name == SERVICES or len(found) != len(ids):
+            raise ValueError(f"checks is not one of {list(CHECKS)}, nor ids of the set's templates, each once")
+        return found
     if name == SERVICES:
         held = {id_: one for id_, one in held.items() if type(port) is int and (not one.ports or port in one.ports)}
     if checks == "all":
         return held
     least = CHECKS.index(checks)
     return {id_: one for id_, one in held.items() if one.severity in CHECKS and CHECKS.index(one.severity) >= least}
+
+
+def by_id(checks: str) -> bool:
+    """Whether a call's `checks` lists templates by their ids, joined by commas, and is no word of CHECKS. No template has such a word for its
+    id (tests/test_nuclei_list.py)."""
+    return checks not in CHECKS
+
+
+def takes(name: str, checks: object) -> bool:
+    """Whether a call of this set may name `checks`: a pick the set offers, or ids of its own templates, each once. The services set takes no
+    ids: its pick is the port's, and a plan counts any finished call of it as that port's (rules/infra_2.py)."""
+    if not isinstance(checks, str):
+        return False
+    if not by_id(checks):
+        return checks in offered(name)
+    try:
+        return bool(picked(name, checks))
+    except ValueError:
+        return False
 
 
 def offered(name: str) -> tuple[str, ...]:

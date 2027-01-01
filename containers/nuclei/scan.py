@@ -4,7 +4,8 @@
 Knight's nuclei profiles hand this script ten flags, each exactly once and each as two arguments, in any order:
 
     --set       a template set the image holds, and any other name is refused
-    --checks    which of the set's templates run: all, or those that call themselves low, medium, high or critical, that and up
+    --checks    which of the set's templates run: all, or those that call themselves low, medium, high or critical, that and up, or
+                the ids of some of them joined by commas, each once; the services set takes no ids
     --sum       the SHA-256 that names those templates and their bytes, as Knight worked it out before the gate was asked
     --address   the IP address the gate approved, IPv4 or IPv6
     --target    the call's target, a host name or an IP address
@@ -182,6 +183,8 @@ LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 REFUSED = "nuclei-run: refused: "
 SUMMARY = "knight-summary"
 LISTED = re.compile(r"[a-z0-9-]+")
+# Templates a call names by their ids.
+IDS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:,[A-Za-z0-9][A-Za-z0-9._-]*)*")
 HASH = re.compile(r"[0-9a-f]{64}")
 PORT_LINE = re.compile(rb"^( +port: )[0-9][0-9, ]*(\r?)$", re.MULTILINE)
 NOT_REACHED = "knight-not-reached"
@@ -325,8 +328,8 @@ def parse_flags(argv: list[str]) -> Call:
     given = _given(argv)
     if given["set"] not in SETS:
         raise Refused("the set is not one the image holds")
-    if given["checks"] not in CHECKS:
-        raise Refused("the checks are not all, low, medium, high or critical")
+    if given["checks"] not in CHECKS and (given["set"] == SERVICES or not IDS.fullmatch(given["checks"])):
+        raise Refused("the checks are not all, low, medium, high or critical, nor ids of a set that takes them")
     if not HASH.fullmatch(given["sum"]):
         raise Refused("the list's sum is not a SHA-256")
     if given["scheme"] not in SCHEMES:
@@ -367,11 +370,17 @@ def listed(name: str) -> list[Template]:
 
 
 def picked(templates: list[Template], checks: str, port: int = 0) -> list[Template]:
-    """The templates a call runs: every one, or those that call themselves at least as severe as `checks`; of the services set those alone
-    that are for the call's port, or for any."""
+    """The templates a call runs: every one, or those that call themselves at least as severe as `checks`, or those alone whose ids it lists,
+    each once and each of the set; of the services set those alone that are for the call's port, or for any."""
     templates = [one for one in templates if not one.ports or port in one.ports]
     if checks == "all":
         return templates
+    if checks not in CHECKS:
+        ids = checks.split(",")
+        named = [one for one in templates if one.id in set(ids)]
+        if len(named) != len(ids):
+            raise Refused("the checks name a template the set does not hold, or one twice")
+        return named
     return [one for one in templates if one.severity in CHECKS and CHECKS.index(one.severity) >= CHECKS.index(checks)]
 
 
