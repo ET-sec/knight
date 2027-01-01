@@ -151,8 +151,9 @@ install_seconds = 487.7
 
 [lab-7.modules]
 "tests/live/test_smuggle_cache_live.py" = 456.7
-# The loop meets nuclei's whole list ten times, once in the scan and again in the fresh calls that judge its matches: 848 s at 200
-# requests a second in run 52999681370, and 981.3 s at 300 on a slower machine in run 53012949201.
+# Measured while the fresh calls that judge nuclei's matches asked its whole list again, ten lists in all: 848 s at 200 requests a second in
+# run 52999681370, and 981.3 s at 300 on a slower machine in run 53012949201. They ask for the matched checks alone now, so the loop meets
+# the list once and the row stands too high until its next run is measured.
 "tests/live/test_loop_all_1_live.py" = 981.3
 
 # The eighth lab job. Its set-up and its install are measured in its first run, 53076856038.
