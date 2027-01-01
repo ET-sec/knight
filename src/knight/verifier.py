@@ -948,7 +948,7 @@ def _wider(engagement: str, run_id: str, verified_scope: dict[str, Any], public_
     `wider`), as the chain says now: none when the run was halted, held or paused, or when one of its calls was refused, and then the next
     knight verify asks. The outcome the first calls gave such a finding leaves the report, since the wider calls give it another; both
     verdicts stand in the chain."""
-    able = {f["id"] for g in report.groups if _shape(findings.lane_row(g.findings[0].get("lane"), f"finding {g.findings[0]['id']}"), g.findings[0]).wider is not None
+    able = {f["id"] for g in report.groups if g.findings and _shape(findings.lane_row(g.findings[0].get("lane"), f"finding {g.findings[0]['id']}"), g.findings[0]).wider is not None
             for f in g.findings}
     left = [o.finding for o in report.outcomes if o.result == "inconclusive" and o.entry is not None and o.finding in able]
     if not left or report.held or _held(engagement, run_id, public_key, report.results, report.paused, verified_scope) is not None:
