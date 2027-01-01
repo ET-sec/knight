@@ -273,7 +273,7 @@ import ipaddress
 
 import yaml
 
-from knight import accounts, accountsource, addresses, anchor, approval, artifacts, asked, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, counting, credential, daemons, decision, egress, emulate_screen, evidence, failure, findings, frames, gate, guard, images, keystore, lab, layout, loot, mac_ranges, modelpipe, naming, observe, parse, parsers, passkey, paths, profile, reconcile, records, relaycall, sandbox, scope, supply, toolkey, tools, vmstamp, wire
+from knight import accounts, accountsource, addresses, anchor, approval, artifacts, asked, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, counting, credential, daemons, decision, egress, emulate_screen, evidence, failure, findings, frames, gate, guard, images, keystore, lab, layout, loot, mac_ranges, modelpipe, naming, nuclei_list, observe, parse, parsers, passkey, paths, profile, reconcile, records, relaycall, sandbox, scope, supply, toolkey, tools, vmstamp, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.verify import VerifyError, access, identity, web
@@ -4937,16 +4937,22 @@ def _file_cluster(result: Result, extra: dict[str, Any], named: list[dict[str, A
         result.reasons = [parse.KUBE_PARTLY.format(n=skipped, of=len(named))]
 
 
+NUCLEI_REFUSAL_MATCHED = "not whole: every answer was a refusal, one of the checks matched on it, and what did not match is not shown absent"
+
+
 def nuclei_filed(records: list[dict[str, Any]], named: list[dict[str, Any]], profile_name: str, checks: str,
                  requests: dict[str, Any] | None, port: int | None = None) -> tuple[list[dict[str, Any]] | None, list[str], str | None]:
     """What a nuclei call files, the reasons it gives and the class it fails with, or None for one that is done: from the
     count of its requests (parse.nuclei_state) and the answers they drew (parse.nuclei_answered). One the target turned away
     fails as the target's doing, one nobody can judge as the tool's. A match is kept whatever they say. A call that is not
     whole and matched nothing files no list, neither an empty one nor its summary alone (parse.nuclei_summary), either of
-    which would say the set ran and matched nothing."""
+    which would say the set ran and matched nothing. A check may look for a refusal itself, as one for a login prompt does for its 401. A call
+    that asked for some checks by their ids, as a fresh one of knight verify does, then gets nothing else, and is done when one of them matched."""
     state, why = parse.nuclei_state(records, profile_name, checks, requests, port)
     told, said = ("whole", None) if requests is None or state == "inconclusive" else parse.nuclei_answered(records, profile_name, requests)
     matched = any(not parse.nuclei_summary(record) for record in named)
+    if told == "turned_away" and matched and nuclei_list.by_id(checks):
+        told, said = "partial", NUCLEI_REFUSAL_MATCHED
     failed = failure.TARGET_CAUSED if told == "turned_away" else failure.TOOL if "inconclusive" in (state, told) else None
     return named if matched or state == told == "whole" else None, [w for w in (why, said) if w is not None], failed
 

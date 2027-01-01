@@ -7374,14 +7374,14 @@ def _refusals(plain: verify_infra.NotPlain) -> list[str]:
 def _not_plain(body: Mapping[str, Any], d: Mapping[str, Any]) -> str:
     """How the target of one done nuclei call, every request of which got an answer, did not answer plainly, or no words when it did. No
     share of refusals is needed: the one request a target refused may be the one that would have matched, so one is enough, and the
-    counts say how many. "Not tested behind the block" is said only when every answer was a block or a failure."""
+    counts say how many. "Not tested behind the block" is said only when every answer was a block or a failure and no check matched on one."""
     plain = verify_infra.not_plain(body.get("nuclei_requests"), d.get("profile"), body.get("nuclei_matches"))
     if plain is None:
         return "what the target answered is not on record"
     said = _refusals(plain)
     if plain.other:
         said.append("a redirect, another status or no known answer came back for some")
-    if sum(plain.refused.values()) == plain.answers:
+    if sum(plain.refused.values()) == plain.answers and not any(isinstance(m, Mapping) and m.get("template") for m in body.get("nuclei_matches") or []):
         said.append("not tested behind the block")
     return "; ".join(said)
 

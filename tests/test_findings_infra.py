@@ -682,6 +682,9 @@ def test_a_caller_that_holds_the_run_gets_the_whole_calls_at_its_next_verify(ver
     for run_id, code, checks, status in (("v1", 1, "knight-agent-ollama", "candidate"), ("v2", 0, "all", "dropped")):
         ran[1:] = []
         capsys.readouterr()
+        # A person who asks first is told that the longer calls may follow, and not when these are the ones.
+        assert cli.main([*argv, "--run-id", f"{run_id}.dry", "--dry-run"]) == 0
+        assert ("three longer calls may follow before a finding is dropped" in capsys.readouterr().out) is (checks != "all")
         assert cli.main([*argv, "--run-id", f"{run_id}.size", "--dry-run", "--json"]) == 0
         (group,) = json.loads(capsys.readouterr().out)["groups"]
         assert cli.main([*argv, "--run-id", run_id, "--heed-pause"]) == code

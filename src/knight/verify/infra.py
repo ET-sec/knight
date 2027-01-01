@@ -89,10 +89,10 @@ PROOF = ("none of the three fresh nuclei calls names the template, but a match o
          "finding a person rejected")
 ELSEWHERE = ("none of the three fresh nuclei calls names the template, and not each of them is known to have reached the address the "
              "finding was last seen at, so they cannot judge the finding")
-# None of three names it, but a run was blocked, redirected, cut short or silent, so it is never a drop.
 # None of three names it, and the three asked for the matched templates alone.
 SMALL = ("none of the three fresh nuclei calls names the template, and they asked for the matched templates alone, which may confirm a finding "
          "and never drop it: three calls with the finding's whole list come next, in this knight verify or the next one")
+# None of three names it, but a run was blocked, redirected, cut short or silent, so it is never a drop.
 UNANSWERED = ("none of the three fresh nuclei calls names the template, and their records do not show that the target answered "
               "every request nuclei sent plainly, so they cannot judge the finding")
 SUMMARIES = "a fresh nuclei call's records hold more than one summary, and a run has one"
