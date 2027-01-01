@@ -983,6 +983,9 @@ class _Chain:
         self.stood: dict[int, str] = {}
         # The rejections among them that hide nothing (findings.set_aside), each with how it stands.
         self.aside: dict[int, str] = {}
+        # The resumes and acknowledgements no start takes for an answer (audit.uncounted), which section 8 says from
+        # knight.report/20 on; empty under an older renderer.
+        self.uncounted: frozenset[int] = frozenset()
 
     def stands(self, seq: int) -> list[Part]:
         """What a dropped finding's line adds after its reason when the rejection at `seq` stands by less than its signer."""
@@ -1104,6 +1107,9 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
     told = _told_stands(renderer)
     chain.stood = {at: by for at, by in findings.not_by_scope(whole, public_key, verified_scope, newer).items() if by in told}
     chain.aside = {at: by for at, by in findings.set_aside(whole, public_key, verified_scope, newer).items() if at in chain.by_seq}
+    if renderer not in UNREAD_ANSWERS and public_key is not None:
+        # Every command that renders hands the operator's key; a caller without one is told nothing of these entries.
+        chain.uncounted = audit.uncounted(whole, public_key, verified_scope)
     scope_sha = decision.scope_sha256(verified_scope)
     scope_claim = Claim("scope", (), (scope_sha,))
     # A blind probe no callback confirmed is a request a scan sent, never a finding: it is left out of every section in
@@ -8413,8 +8419,14 @@ def _kill_parts(d: dict[str, Any], renderer: str) -> list[Part]:
     return out
 
 
-def _stop_parts(kind: str, d: dict[str, Any], renderer: str = RENDERER) -> list[Part]:
-    """What one stop or incident entry says, in Knight's words around the values it holds."""
+# What section 8 says, from knight.report/20 on, of a resume or an acknowledgement no start takes for an answer. It names no
+# reason and nobody at fault: the entry may be older than the kept answer, or its passkey may have left the scope since.
+NOT_COUNTED = "; it does not count, since it is not signed for that stop as the scope this report was made with asks"
+
+
+def _stop_parts(kind: str, d: dict[str, Any], renderer: str = RENDERER, counts: bool = True) -> list[Part]:
+    """What one stop or incident entry says, in Knight's words around the values it holds. `counts` is False for an answer to a stop that
+    every start passes over (audit.uncounted)."""
     if kind == audit.HALT_INCOMPLETE:
         # The halt it follows, then each cause the entry types, in fixed words that name no daemon or socket: the
         # daemons that hold this engagement's recorded work and were not reached (audit._gaps' groups), how many of
@@ -8444,6 +8456,8 @@ def _stop_parts(kind: str, d: dict[str, Any], renderer: str = RENDERER) -> list[
             return ["halt by the operator's account on this machine: ", _typed(d.get("reason"), renderer), "."]
         return ["halt by ", _v(d.get("by"), "name" if renderer in NO_WITHHELD else LOGIN), ": ", _typed(d.get("reason"), renderer), "."]
     if kind == "resume":
+        if not counts:
+            return ["a resume recorded for ", _v(d.get("operator"), "name"), ", naming the halt at entry ", _v(d.get("halt_entry"), "text"), NOT_COUNTED, "."]
         return ["resume by ", _v(d.get("operator"), "name"), ", lifting the halt at entry ", _v(d.get("halt_entry"), "text"), "."]
     if kind == "lane_stopped":
         stopped: list[Part] = ["lane ", _v(d.get("lane"), "name"), " stopped after a call to ", *_on(d), ": ", _v(_reasons(d), "text")]
@@ -8453,6 +8467,9 @@ def _stop_parts(kind: str, d: dict[str, Any], renderer: str = RENDERER) -> list[
         n = len(seen) if isinstance(seen, list) else 0
         return [f"the run paused as a suspected injection after {_plural(n, 'refusal', 'refusals')}, threshold ", _v(d.get("threshold"), "text"),
                 ", runs ", _v(", ".join(str(r) for r in d.get("run_ids") or []), "id"), "."]
+    if kind == "pause_acknowledged" and not counts:
+        return ["an acknowledgement recorded for ", _v(d.get("operator"), "name"), ", of the pause at entry ", _v(d.get("pause_entry"), "text"), " of run ",
+                _v(d.get("run_id"), "id"), NOT_COUNTED, "."]
     if kind == "pause_acknowledged":
         return ["the pause at entry ", _v(d.get("pause_entry"), "text"), " of run ", _v(d.get("run_id"), "id"), " was acknowledged by ", _v(d.get("operator"), "name"), "."]
     if kind == "credential_revoke":
@@ -8484,7 +8501,7 @@ def _stops(chain: _Chain, renderer: str = RENDERER) -> Section:
     for e in chain.entries:
         if e.get("kind") in kinds and isinstance(e.get("data"), dict):
             lines.append(_fact(chain.claim("stop", [e["seq"]]), f"At audit chain entry {e['seq']}, written ", _v(e.get("time"), "time"), ": ",
-                               *_stop_parts(str(e["kind"]), e["data"], renderer)))
+                               *_stop_parts(str(e["kind"]), e["data"], renderer, e["seq"] not in chain.uncounted)))
     caused: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     key: tuple[str, ...]
     for e in chain.entries:

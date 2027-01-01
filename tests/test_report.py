@@ -16243,3 +16243,34 @@ def test_a_lanes_closed_word_is_learned_only_where_a_target_wrote_it():
     held = {v.text for v in report._record_values([({"seq": 1}, {}, {"grpc_api": grpc})], [], [], set(), renderer=NEWEST)}
     assert held == {"checked", "Purchase", "shop.Order", "string", "note", "extra", "basket", ".shop.Line"}
     assert {"offered", "methods", "group", "reflection"} <= {v.text for v in report._record_values([({"seq": 1}, {}, {"grpc_api": grpc})], [], [], set(), renderer=SEVENTEEN)}
+
+
+def test_section_8_says_of_a_resume_and_an_acknowledgement_no_start_takes_that_they_do_not_count(home, signed, keys, idle_daemons):
+    # Each was printed as an answer: 'was acknowledged by' of an entry anybody who can write the chain can add, while the calls went on refusing.
+    report = importlib.import_module("knight.report")
+    scan()
+    path, pub = signed
+    verified = scope.verify(path, pub)
+    audit.halt(ENGAGEMENT, "drill", "tester")
+    audit.append(ENGAGEMENT, "resume", {"operator": "operator-9", "halt_entry": {"seq": 1, "hash": "0" * 64}})
+    audit.resume(ENGAGEMENT, verified["operator"], keys[0], keys[1], verified_scope=verified)
+    pause = audit.append(ENGAGEMENT, "injection_suspected", {"refusals": [1, 2, 3], "threshold": 3, "run_ids": ["z1"]})
+    audit.append(ENGAGEMENT, audit.ACKNOWLEDGED, {"operator": "operator-9", "run_id": "z1", "pause_entry": {"seq": pause["seq"], "hash": pause["hash"]}})
+    notes = report.load_notes(NOTES)
+
+    def told(renderer):
+        model = report.build(ENGAGEMENT, verified, None, notes, renderer=renderer, public_key=pub)
+        for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+            kept, _entry = report.write(m, tier, report.render(m, tier))
+            assert report.lint(kept, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == [], (renderer, tier)
+        return [shown.split(": ", 1)[1] for shown, _cid in fact_lines(report.render(model, "full"), 8) if "resume" in shown or "acknowledg" in shown]
+
+    forged, true, answer = told(NEWEST)
+    assert forged.startswith("a resume recorded for operator-9, naming the halt at entry ") and forged.endswith(report.NOT_COUNTED + ".")
+    assert true.startswith(f"resume by {verified['operator']}, lifting the halt at entry ") and "count" not in true
+    assert answer.startswith("an acknowledgement recorded for operator-9, of the pause at entry ") and answer.endswith(report.NOT_COUNTED + ".")
+    assert audit.paused(audit.entries(ENGAGEMENT), "z1", pub, verified_scope=verified) == pause
+    # A report the version before wrote renders and lints as it did.
+    assert not any("count" in line for line in told(NINETEEN)) and told(NINETEEN)[2].endswith("was acknowledged by operator-9.")
+    audit.acknowledge(ENGAGEMENT, "z1", verified["operator"], keys[0], keys[1], verified_scope=verified)
+    assert told(NEWEST)[3].endswith(f"was acknowledged by {verified['operator']}.")

@@ -2325,7 +2325,7 @@ def _halt_standing(chain: list[dict[str, Any]], public_key: Path | None, verifie
     return None if place is not None and any(_lifts(e, named, key, place, verified_scope) for e in resumes) else named
 
 
-def _lifts(entry: dict[str, Any], halt: dict[str, Any], key: Any, place: int, verified_scope: dict[str, Any] | None) -> bool:
+def _lifts(entry: dict[str, Any], halt: dict[str, Any] | None, key: Any, place: int, verified_scope: dict[str, Any] | None) -> bool:
     """Whether a `resume` entry lifts `halt`, named by its seq and hash: the operator signed a resume naming this engagement and that
     halt, and its passkey half holds where the scope asks for one (touched). An entry of that kind alone lifts nothing."""
     from knight import signer
@@ -2339,6 +2339,41 @@ def _lifts(entry: dict[str, Any], halt: dict[str, Any], key: Any, place: int, ve
         return False
     return (isinstance(said, dict) and said.get("engagement") == entry.get("engagement") and said.get("resume") is True
             and said.get("halt_entry") == halt and data.get("halt_entry") == halt)
+
+
+def uncounted(chain: list[dict[str, Any]], public_key: Path | None, verified_scope: dict[str, Any]) -> frozenset[int]:
+    """The `resume` and `pause_acknowledged` entries of the whole verified `chain` that no start takes for an answer under the scope in force, by
+    their seq: one the operator did not sign for the halt or the pause it names, or one without the passkey's answer the scope asks
+    for (`_lifts`, `_acknowledges`). All of them without the operator's key. A resume that lifted a halt file alone, with no halt of the chain left standing, names none."""
+    from knight import scope
+
+    answers = [e for e in chain if e.get("kind") in ("resume", ACKNOWLEDGED)]
+    try:
+        key, place = scope.public_pair(public_key) if public_key is not None else None, place_for(chain, public_key)
+    except Exception:  # noqa: BLE001 - loading the key, as in paused: without the operator's pair none can count
+        key, place = None, None
+    if key is None or place is None:
+        return frozenset(e["seq"] for e in answers)
+    halt: dict[str, Any] | None = None
+    pauses: dict[int, dict[str, Any]] = {}
+    gone = set()
+    for e in chain:
+        data = e.get("data") if isinstance(e.get("data"), dict) else {}
+        if e.get("kind") == "halt":
+            halt = {"seq": e["seq"], "hash": e["hash"]}
+        elif e.get("kind") in PAUSES:
+            pauses[e["seq"]] = e
+        elif e.get("kind") == "resume":
+            if _lifts(e, halt, key, place, verified_scope):
+                halt = None
+            else:
+                gone.add(e["seq"])
+        elif e.get("kind") == ACKNOWLEDGED:
+            named = data.get("pause_entry")
+            pause = pauses.get(named["seq"]) if isinstance(named, dict) and type(named.get("seq")) is int else None
+            if pause is None or not _acknowledges(e, str(pause.get("engagement", "")), str(data.get("run_id")), pause, key, place, verified_scope):
+                gone.add(e["seq"])
+    return frozenset(gone)
 
 
 def _unlifted(chain: list[dict[str, Any]]) -> dict[str, Any] | None:
