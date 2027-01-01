@@ -195,7 +195,7 @@ def test_a_pause_is_shown_until_an_answer_the_key_proves(keys):  # noqa: F811
     assert shown(chain, public_key=keys[1])["pauses"] == []
     unread = shown(chain)
     assert (unread["pauses"], unread["answers_read"]) == ([said], False)
-    assert "give --pub to leave out the ones already answered" in printed(unread)
+    assert "give --scope and --pub to leave out the ones already answered" in printed(unread)
 
 
 def test_many_pauses_never_fill_the_screen():

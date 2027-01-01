@@ -322,7 +322,7 @@ def text(shown: dict[str, Any], commands_for: str | None = None, slow: float | N
         parts.append((4, f"PAUSED: the newest {PAUSES} pauses are named here, and {len(shown['pauses']) - PAUSES} older pauses stand too"))
     for pause in shown["pauses"][-PAUSES:]:
         parts.append((4, f"PAUSED by entry {pause['entry']}, {_name_shown(pause['kind'])}: knight audit acknowledge lifts it"
-                      + ("" if shown["answers_read"] else " (give --pub to leave out the ones already answered)")))
+                      + ("" if shown["answers_read"] else " (give --scope and --pub to leave out the ones already answered)")))
     for plan in shown["waiting"]:
         ranks = ", ".join(str(r) for r in plan["ranks"][:RANKS]) + (f" and {len(plan['ranks']) - RANKS} more" if len(plan["ranks"]) > RANKS else "")
         parts.append((5, f"waited for your signature when planned: ranks {ranks} of plan entry {plan['entry']} ({_cut(plan['rules'], TOOL_WIDTH)})"))

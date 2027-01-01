@@ -2803,7 +2803,8 @@ def _campaign_watch(args: argparse.Namespace, sleep: Callable[[float], None] = t
             began = time.monotonic()
             entries = audit.entries(args.engagement)
             shown = screen.view(entries, engagement=args.engagement, now=datetime.now(UTC), limits=limits, limits_why=why, scope_sha256=sha256,
-                                public_key=pub, halted=audit.halted(args.engagement), verified_scope=verified)
+                                public_key=audit.judging_key(entries, args.engagement, pub, verified), halted=audit.halted(args.engagement),
+                                verified_scope=verified)
             if args.streamer:
                 shown = screen.streamed(shown, entries, _alias)
             took = time.monotonic() - began

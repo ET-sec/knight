@@ -2667,6 +2667,24 @@ def touched(entry: dict[str, Any], verified_scope: dict[str, Any] | None) -> boo
     return True
 
 
+def judging_key(entries: list[dict[str, Any]], engagement: str, public_key: Path | None, verified_scope: dict[str, Any] | None) -> Path | None:
+    """`public_key`, or None where nothing here can say whether an answer needs a passkey too: no scope is given, this machine keeps no pin
+    for the engagement, and its chain says that passkeys were in play and not that the pin was dropped since, as for a chain read on another
+    machine. An answer the key file alone signed would read as one that counts there. For a screen; every start reads the scope."""
+    if public_key is None or verified_scope is not None:
+        return public_key
+    from knight import passkey
+
+    try:
+        if passkey.pinned(engagement) is not None:
+            return public_key
+    except passkey.PasskeyError:
+        return None
+    pins = [e["kind"] for e in entries if e.get("kind") in ("passkey_pin_moved", "passkey_pin_dropped")]
+    asked = pins[-1] == "passkey_pin_moved" if pins else any(e.get("kind") in ("passkey_policy", "passkey_policy_changed") for e in entries)
+    return None if asked else public_key
+
+
 # What says that the signer of a finding's yes or no might sign it (borne_out): the scope in force, Knight's own note of a
 # passkey whose assertion the entry does not hold, or nothing but the chain the entry stands in.
 BY_SCOPE, BY_NOTE, BY_CHAIN = "scope", "note", "chain"

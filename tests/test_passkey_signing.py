@@ -1040,12 +1040,26 @@ def test_where_no_passkey_is_asked_for_an_older_acknowledgement_counts_as_before
         assert audit.paused(audit.entries("lab-001"), "r1", keys[1], **given) is None
 
 
+def test_a_screen_judges_no_answer_where_nothing_here_says_whether_it_needs_a_passkey(tmp_path, home, keys):
+    """knight campaign watch with the public key alone took an answer of the key file's for one that counts, on a chain of a passkey engagement
+    read where no pin is kept."""
+    said = []
+    assert audit.judging_key([], "lab-001", keys[1], None) == keys[1] and audit.judging_key([], "lab-001", None, None) is None
+    for kind, judged in (("passkey_policy", False), ("passkey_pin_moved", False), ("passkey_pin_dropped", True), ("passkey_policy_changed", True), ("passkey_pin_moved", False)):
+        said.append({"kind": kind})
+        assert (audit.judging_key(said, "lab-001", keys[1], None) == keys[1]) is judged, kind
+        # With the scope in hand it says what each answer needs.
+        assert audit.judging_key(said, "lab-001", keys[1], {"engagement": "lab-001"}) == keys[1]
+    passkey.write_pin("lab-001", [{"name": "laptop", "credential_id": "x", "public_key": "", "alg": -7, "rp_id": "localhost", "synced": False}])
+    assert audit.judging_key(said, "lab-001", keys[1], None) == keys[1]
+
+
 def test_every_reader_of_an_answer_is_handed_the_scope_in_force():
     """A reader that forgets it falls back to the pin, which takes no key file alone where the scope would: too strict, and never unseen."""
     import ast
 
-    src, asks = Path(audit.__file__).parent, {"paused", "legal_hold", "unanswered_crash", "unanswered", "refusals", "counted_refusals", "answered", "pause_refusal", "pause_check", "standing"}
-    defined = {"audit": {"paused", "legal_hold", "standing"}, "control": {"unanswered_crash"}, "run": {"pause_refusal", "pause_check"},
+    src, asks = Path(audit.__file__).parent, {"paused", "legal_hold", "unanswered_crash", "unanswered", "refusals", "counted_refusals", "answered", "pause_refusal", "pause_check", "standing", "halt_stands"}
+    defined = {"audit": {"paused", "legal_hold", "standing", "halt_stands"}, "control": {"unanswered_crash"}, "run": {"pause_refusal", "pause_check"},
                "campaign": {"unanswered", "refusals", "counted_refusals", "answered"}}
     bare = []
     for path in sorted(src.glob("*.py")):
@@ -1055,8 +1069,9 @@ def test_every_reader_of_an_answer_is_handed_the_scope_in_force():
             if name in asks and (of in ("audit", "control", "campaign", "run") and (isinstance(node.func, ast.Attribute) or name in defined.get(path.stem, ()))) and not any(
                     k.arg == "verified_scope" for k in node.keywords) and not any(isinstance(a, ast.Name) and a.id in ("verified_scope", "sc") for a in node.args):
                 bare.append(f"{path.stem} {ast.unparse(node)}")
-    # The first asks only whether the entry is a pause of that run id; the second counts no answer at all, with no key.
-    assert bare == ["campaign audit.paused([pause], run_id, None)", "datastatus audit.legal_hold(entries, None)"], bare
+    # The first asks only whether the entry is a pause of that run id; the second and the last count no answer at all, with no key.
+    assert bare == ["campaign audit.paused([pause], run_id, None)", "datastatus audit.legal_hold(entries, None)",
+                    "modelpipe audit.halt_stands(engagement, entries, None, None)"], bare
 
 
 @needs_opa
