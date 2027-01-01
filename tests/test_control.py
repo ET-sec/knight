@@ -943,6 +943,10 @@ def test_a_continue_entry_that_holds_no_statement_answers_no_crash(monkeypatch, 
         entry = audit.append(ENG, "sched", {**old_shape, "crash_seq": crash["seq"]})
         assert (f"the signed continue at audit chain entry {entry['seq']} {older}, so it answers nothing, and a new "
                 "signed continue is needed") in refused_words()
+        # One a passkey signed, from before the passkey's answer was kept, answers nothing only where the scope asks for a passkey, and the words say so.
+        entry = audit.append(ENG, "sched", {**old_shape, "signer": "webauthn", "statement": "{}", "crash_seq": crash["seq"]})
+        assert (f"the signed continue at audit chain entry {entry['seq']} was written before Knight kept a signed continue's passkey's answer in the "
+                "chain, so it answers nothing where the scope asks for a passkey, and a new signed continue is needed there") in refused_words()
         # The signed continue answers it, and the chain holds what it signed.
         assert codes(kf.signed_continue(signed)) == []
         assert not control.paused(ENG) and not daemon.holds.held(ENG)
